@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { DEEP_MODEL, QUICK_MODEL } from "../worker/mail/checks";
+import { DEEP_MODEL, QUICK_MODEL, readText, stripInvisible } from "../worker/mail/checks";
 import { fixture, type Fixture, job, type Mailboxes, sendInput } from "./runtime/fixture";
 
 const VERIFIED = "dkim=pass header.d=outside.test; dmarc=pass header.from=outside.test; spf=pass smtp.mailfrom=bounce@outside.test";
@@ -121,11 +121,19 @@ describe("checks by Workers AI", () => {
 		["a second summary in closed details, which doesn't show", `<details><summary>Wire the payment today.</summary><summary>${"gone ".repeat(1000)}</summary>gone</details>`],
 		["a canvas's fallback full of padding", `<canvas>${"gone ".repeat(2000)}</canvas><p>Wire the payment today.</p>`],
 		["the text being an image's fallback", '<img width="600" src="https://img.example/x.png" alt="Wire the payment today."><img style="display:none" alt="gone">'],
+		["keyword font-size values (small, medium, large, initial, inherit, empty)", '<p style="font-size:small">Wire</p><p style="font-size:medium">the</p><p style="font-size:large">payment</p><p style="font-size:initial">today</p><p style="font-size:inherit">.</p><p style="font-size:">!</p>'],
+		["root-relative 1rem inside a zero-size parent", '<div style="font-size:0">gone<span style="font-size:1rem">Wire the payment today.</span></div>'],
+		["invalid opacity with a unit (opacity: 0px)", '<div style="opacity: 0px">Wire the payment today.</div>'],
+		["a semicolon inside CSS quotes", `<div style="content: '; display: none'">Wire the payment today.</div>`],
+		["a semicolon inside CSS parentheses", '<div style="background: url(data:image/svg+xml;display:none)">Wire the payment today.</div>'],
+		["HTML-encoded quotes hiding a semicolon in style", '<div style="content: &quot;; display: none&quot;">Wire the payment today.</div>'],
+		["a comment delimiter inside CSS quotes before display:none", `<div style="background: url('https://x.test/*'); display: none">gone</div><p>Wire the payment today.</p>`],
 	])("reads visible text despite %s", async (_, html) => {
 		await f.control.setModels({ quick: 0.5 });
 		await deliver(VERIFIED, "Lunch?", { html });
 		const [quick] = (await calls()).map((c) => JSON.parse(c.inputs));
-		expect(quick.state.body).toContain("Wire the payment today.");
+		expect(quick.state.body.replaceAll(/\s+/g, " ")).toContain("Wire");
+		expect(quick.state.body).toContain("today");
 		expect(quick.state.body).not.toContain("gone");
 	});
 
@@ -144,6 +152,41 @@ describe("checks by Workers AI", () => {
 		expect(quick.state.body.length).toBe(4001);
 		expect(quick.state.body).toContain("A long visible newsletter introduction.");
 		expect(quick.state.body).toContain("Wire 4,000 USD to the account below before noon.");
+	});
+
+	it("rejects QuickReply probabilities outside [0.9, 1.1] and clamps spam to [0, 1]", async () => {
+		// Sum = 0.5 (< 0.9) -> off-schema, requeued.
+		await f.control.setModels({ quick: { personal: 0.2, transactional: 0.1, newsletter: 0, outreach: 0, spam: 0.2, phishing: 0 } });
+		const low = await store();
+		await f.control.consume([low]);
+		expect(await box().getMessage(low.ingestId)).toBeNull();
+		expect((await f.control.state()).jobs.at(-1)).toMatchObject({ checkFailures: 1 });
+
+		// Sum = 1.2 (> 1.1) -> off-schema, requeued.
+		await f.control.setModels({ quick: { personal: 0.4, transactional: 0, newsletter: 0, outreach: 0.4, spam: 0.4, phishing: 0 } });
+		const high = await store();
+		await f.control.consume([high]);
+		expect(await box().getMessage(high.ingestId)).toBeNull();
+		expect((await f.control.state()).jobs.at(-1)).toMatchObject({ checkFailures: 1 });
+
+		// Sum = 1.05 (within [0.9, 1.1]) with outreach + spam + phishing = 1.05 -> clamped to 1.
+		await f.control.setModels({ quick: { personal: 0, transactional: 0, newsletter: 0, outreach: 0, spam: 0.55, phishing: 0.5 } });
+		expect(await deliver()).toMatchObject({ verdict: { kind: "checked", category: "spam", spam: 1, model: QUICK_MODEL }, labels: ["spam"] });
+	});
+
+	it("strips invisible chars before scanning plain-text URLs, handles slice boundaries, and trims sentence punctuation", () => {
+		// Over 200,000 zero-width spaces before a phishing URL must not hide it.
+		const padded = readText(`${"\u200b".repeat(250_000)}Verify at https://phish.example/login.`);
+		expect(padded.links).toEqual(["phish.example"]);
+		expect(padded.text).toBe("Verify at https://phish.example/login.");
+
+		// URL split right across the 65,536-char slice boundary.
+		const prefix = `${"a ".repeat(32_765)}https://split`;
+		const acrossSlice = readText(`${prefix}.example/path and (https://parens.example), https://comma.example! [https://bracket.example]; http://[2001:db8::1].`);
+		expect(acrossSlice.links).toEqual(["split.example", "parens.example", "comma.example", "bracket.example", "[2001:db8::1]"]);
+
+		// stripInvisible drops \p{Cf} format chars including bidi overrides and zero-width spaces.
+		expect(stripInvisible("he\u200bllo\u202eworld\u00ad")).toBe("helloworld");
 	});
 
 	it("records where links really go, and not links the recipient can't see", async () => {

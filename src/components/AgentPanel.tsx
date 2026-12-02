@@ -1,4 +1,5 @@
 import type { AgentMessage, AgentThread } from "#shared";
+import { MAX_AGENT_QUESTION } from "#shared/schemas";
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
 import { Link, useParams } from "@tanstack/react-router";
@@ -66,7 +67,7 @@ function Chat({ mobile }: { mobile: boolean }) {
 	}, [messages.length, pending, waiting]);
 
 	const send = () => {
-		const question = text.trim();
+		const question = text.trim().slice(0, MAX_AGENT_QUESTION);
 		if (!question || waiting) return;
 		ask(qc, question, context);
 		setText("");
@@ -139,6 +140,7 @@ function Chat({ mobile }: { mobile: boolean }) {
 					<Textarea
 						autoFocus={!leftOpen}
 						rows={1}
+						maxLength={MAX_AGENT_QUESTION}
 						value={text}
 						onChange={(e) => setText(e.target.value)}
 						onKeyDown={(e) => {

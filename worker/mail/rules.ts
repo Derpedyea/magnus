@@ -1,6 +1,6 @@
 import type { Rule, RuleAnswer } from "#shared";
 import { z } from "zod";
-import { CheckError, describe, type MailFacts, type Models, parsedJson } from "./checks";
+import { CheckError, describe, type MailFacts, type Models, parsedJson, stripInvisible } from "./checks";
 
 // Workers AI's reading of the AI conditions of a mailbox's rules (RuleInput.ai), for new mail whose other conditions
 // match. One call reads the message once for all of them. Mail going to Spam isn't read (Mailbox.aiRules()), so a
@@ -29,17 +29,18 @@ const Answers = z.object({ answers: z.array(z.object({ rule: z.number().int(), m
 
 /**
  * The model's answer to each rule's AI condition, by rule id. One it doesn't answer is left out, and doesn't match.
- * Throws when the model can't be reached or answers off-schema; the queue retries it.
+ * Throws when the model can't be reached, answers off-schema, or answers no valid rules; the queue retries it.
  */
 export async function checkRules(models: Models, facts: MailFacts, rules: Pick<Rule, "id" | "ai">[]): Promise<Record<string, RuleAnswer>> {
+	if (rules.length === 0) return {};
 	const reply = Reply.safeParse(
 		await models.run(RULES_MODEL, {
 			messages: [
 				{ role: "system", content: INSTRUCTIONS },
 				{ role: "user", content: JSON.stringify({ conditions: rules.map((r, i) => ({ rule: i + 1, condition: r.ai })), email: describe(facts) }) },
 			],
-			// Reasoning shares this budget; an answer cut short has no content and fails below.
-			max_completion_tokens: 1500,
+			// Reasoning shares this budget; scales with rule count so larger rule sets don't get cut short.
+			max_completion_tokens: Math.min(4000, Math.max(1500, 1000 + rules.length * 150)),
 			reasoning_effort: "low",
 			response_format: {
 				type: "json_schema",
@@ -73,7 +74,13 @@ export async function checkRules(models: Models, facts: MailFacts, rules: Pick<R
 	const byId: Record<string, RuleAnswer> = {};
 	for (const a of answers.data.answers) {
 		const rule = rules[a.rule - 1];
-		if (rule && !(rule.id in byId)) byId[rule.id] = { match: a.match, reason: a.reason.slice(0, MAX_REASON) };
+		if (rule && !(rule.id in byId)) {
+			const reason = stripInvisible(a.reason).replaceAll(/\s+/g, " ").replaceAll(/\p{Cc}/gu, "").trim().slice(0, MAX_REASON);
+			byId[rule.id] = { match: a.match, reason };
+		}
 	}
+	const answered = Object.keys(byId).length;
+	if (answered === 0) throw new CheckError(`${RULES_MODEL} answered no rules`);
+	if (answered < rules.length) console.warn(JSON.stringify({ msg: "rules check partial", expected: rules.length, answered }));
 	return byId;
 }

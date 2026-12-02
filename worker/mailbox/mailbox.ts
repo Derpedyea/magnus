@@ -1253,6 +1253,15 @@ export class Mailbox extends DurableObject<Env> {
 		return read("<", query.before ?? { at: Number.MAX_SAFE_INTEGER, id: "" }, limit);
 	}
 
+	/** Existing threads among these ids, newest first, for validating and previewing multi-thread actions. */
+	async getThreads(threadIds: string[]): Promise<ThreadSummary[]> {
+		if (threadIds.length === 0) return [];
+		return this.sql
+			.exec<ThreadRow>(`${THREAD_SELECT} WHERE t.id IN (SELECT value FROM json_each(?1)) ORDER BY t.last_message_at DESC, t.id DESC`, JSON.stringify(threadIds))
+			.toArray()
+			.map(toThreadSummary);
+	}
+
 	async getThread(threadId: string): Promise<ThreadDetail | null> {
 		const thread = this.sql.exec<ThreadRow>(`${THREAD_SELECT} WHERE t.id = ?1`, threadId).toArray()[0];
 		if (!thread) return null;
@@ -1589,18 +1598,20 @@ export class Mailbox extends DurableObject<Env> {
 	}
 
 	/**
-	 * The enabled rules with an AI condition, for the queue to have the model check of new mail before it delivers it
-	 * (worker/mail/rules.ts). None for mail going to Spam, or whose sender is forged: no model reads that, and no rule
-	 * files it by what one says. Nor for mail already here (needsCheck()), whose second copy isn't checked and so can't
-	 * be told from mail going to Spam, and which ingest() drops whatever the model says. Nor while the mailbox is being
-	 * deleted.
+	 * Enabled rules through the last enabled AI rule, for the queue to pick AI candidates (aiRuleCandidates()) before
+	 * delivering mail (worker/mail/rules.ts). Earlier static rules are included so a matching `stop` rule can short-circuit
+	 * shadowed AI rules. None for mail going to Spam, unchecked mail (even with the Screener on), or forged senders: no
+	 * model reads that, and no rule files it by what one says. Nor for mail already here (needsCheck()), nor while the
+	 * mailbox is being deleted.
 	 */
 	async aiRules(sender: SenderCheck, check: MailCheck | null, messageIdHeader: string | null, ingestId: string, bodyDigest: string): Promise<Rule[]> {
 		if (this.sql.exec(`SELECT 1 FROM _meta WHERE key = 'destroying'`).toArray().length > 0) return [];
 		if (this.alreadyHere(ingestId, messageIdHeader, bodyDigest)) return [];
 		const verdict = this.judge(sender, check);
-		if (verdict.kind === "spoofed" || placeFor(verdict, this.mailSettings()) === "spam") return [];
-		return this.ruleList().filter((r) => r.enabled && r.ai !== null);
+		if (verdict.kind === "spoofed" || verdict.kind === "unchecked" || placeFor(verdict, this.mailSettings()) === "spam") return [];
+		const enabled = this.ruleList().filter((r) => r.enabled);
+		const lastAi = enabled.findLastIndex((r) => r.ai !== null);
+		return lastAi < 0 ? [] : enabled.slice(0, lastAi + 1);
 	}
 
 	/** Adds a rule, last. Says why when it can't (refuseRule()), or when the mailbox has as many as it can. */

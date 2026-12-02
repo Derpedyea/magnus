@@ -1,5 +1,6 @@
 import {
 	type Address,
+	aiRuleCandidates,
 	type AuthResults,
 	type InboundJob,
 	type IngestInput,
@@ -7,7 +8,6 @@ import {
 	type MailCheck,
 	labelFromTag,
 	type MailHeader,
-	matchConditions,
 	MAX_AI_RULES,
 	MAX_THREAD_REFERENCES,
 	normalizeAddress,
@@ -128,8 +128,9 @@ export async function ingest(env: Env, job: InboundJob, models: Models = env.AI)
 	const cc = flatten(email.cc);
 	const headers = keptHeaders(email);
 	const ruleFacts: RuleFacts = { from, to, cc, envelopeTo: job.envelopeTo, subject, text, headers, sender, attachments: email.attachments.map((a) => ({ inline: isInline(a) })) };
-	// Rules whose AI conditions the model reads, once the rest of each matches. Imported mail stays where it was filed.
-	const candidates = imported ? [] : (await mailbox.aiRules(sender, check, messageIdHeader, messageId, bodyDigest)).filter((rule) => matchConditions(rule, ruleFacts)).slice(0, MAX_AI_RULES);
+	// Rules whose AI conditions the model reads, once the rest of each matches and no earlier static stop-rule matches.
+	// Imported mail stays where it was filed.
+	const candidates = imported ? [] : aiRuleCandidates(await mailbox.aiRules(sender, check, messageIdHeader, messageId, bodyDigest), ruleFacts).slice(0, MAX_AI_RULES);
 	let ruleAnswers: Record<string, RuleAnswer> | undefined;
 	if (candidates.length > 0) {
 		const mail = facts ?? (await read());

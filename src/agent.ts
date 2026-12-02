@@ -1,7 +1,8 @@
-import type { AgentMessage, PendingAction } from "#shared";
+import type { AgentMessage, AgentThread, PendingAction } from "#shared";
 import { MAX_AGENT_MESSAGES } from "#shared/schemas";
 import type { QueryClient } from "@tanstack/react-query";
 import { createStore } from "@tanstack/react-store";
+import { z } from "zod";
 import { api, errorMessage } from "./api";
 
 // The assistant's side panel (components/AgentPanel.tsx): whether it's open, and the conversation in it. Stores rather
@@ -11,10 +12,22 @@ const OPEN = "agent-open";
 const CHAT = "agent-chat";
 
 /** Open or not, kept across visits. */
-export const agentOpen = createStore(localStorage.getItem(OPEN) === "1");
+function readOpen(): boolean {
+	try {
+		return localStorage.getItem(OPEN) === "1";
+	} catch {
+		return false;
+	}
+}
+
+export const agentOpen = createStore(readOpen());
 export function toggleAgent(open = !agentOpen.state) {
-	if (open) localStorage.setItem(OPEN, "1");
-	else localStorage.removeItem(OPEN);
+	try {
+		if (open) localStorage.setItem(OPEN, "1");
+		else localStorage.removeItem(OPEN);
+	} catch {
+		// Storage unavailable (private mode or blocked): keep in-memory state.
+	}
 	agentOpen.setState(() => open);
 }
 
@@ -31,11 +44,60 @@ export type AgentContext = { mailboxId: string; threadId: string } | null;
 
 const EMPTY: Chat = { messages: [], pending: null, waiting: false, error: null };
 
+const SavedThreadSchema = z.object({
+	mailboxId: z.string(),
+	id: z.string(),
+	subject: z.string(),
+	participants: z.array(z.object({ address: z.string(), name: z.string().optional() })),
+	lastMessageAt: z.number(),
+	unreadCount: z.number(),
+}) satisfies z.ZodType<AgentThread>;
+
+const SavedMessageSchema = z.discriminatedUnion("role", [
+	z.object({ role: z.literal("user"), content: z.string() }),
+	z.object({
+		role: z.literal("assistant"),
+		content: z.string(),
+		toolCalls: z.array(z.object({ id: z.string(), name: z.string(), arguments: z.string() })).optional(),
+	}),
+	z.object({
+		role: z.literal("tool"),
+		toolCallId: z.string(),
+		name: z.string(),
+		content: z.string(),
+		summary: z.string(),
+		threads: z.array(SavedThreadSchema).optional(),
+	}),
+]) satisfies z.ZodType<AgentMessage>;
+
+const SavedPendingSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	args: z.record(z.string(), z.unknown()),
+	summary: z.string(),
+	threads: z.array(SavedThreadSchema).optional(),
+}) satisfies z.ZodType<PendingAction>;
+
+const SavedChatSchema = z.object({
+	messages: z.array(SavedMessageSchema),
+	pending: SavedPendingSchema.nullable().default(null),
+});
+
+/** Parses saved tab chat state defensively: corrupt or stale storage falls back to an empty chat. */
+export function parseSavedChat(raw: string | null): Chat {
+	if (!raw) return EMPTY;
+	try {
+		const parsed = SavedChatSchema.safeParse(JSON.parse(raw));
+		return parsed.success ? { ...EMPTY, messages: parsed.data.messages, pending: parsed.data.pending } : EMPTY;
+	} catch {
+		return EMPTY;
+	}
+}
+
 /** Kept for this tab, so a reload doesn't lose it, and no longer: it quotes mail. */
 function restore(): Chat {
 	try {
-		const saved = JSON.parse(sessionStorage.getItem(CHAT) ?? "null") as Pick<Chat, "messages" | "pending"> | null;
-		return saved ? { ...EMPTY, messages: saved.messages, pending: saved.pending } : EMPTY;
+		return parseSavedChat(sessionStorage.getItem(CHAT));
 	} catch {
 		return EMPTY;
 	}
@@ -45,7 +107,9 @@ export const agentChat = createStore<Chat>(restore());
 agentChat.subscribe(() => {
 	const { messages, pending } = agentChat.state;
 	if (messages.length === 0) {
-		sessionStorage.removeItem(CHAT);
+		try {
+			sessionStorage.removeItem(CHAT);
+		} catch {}
 		return;
 	}
 	// Thrown here, a full quota would come out of setState(), and stop whatever set it from asking: past it, the end of
@@ -56,7 +120,9 @@ agentChat.subscribe(() => {
 		try {
 			sessionStorage.setItem(CHAT, JSON.stringify({ messages: recent(messages), pending }));
 		} catch {
-			sessionStorage.removeItem(CHAT);
+			try {
+				sessionStorage.removeItem(CHAT);
+			} catch {}
 		}
 	}
 });
@@ -131,7 +197,7 @@ function recent(messages: AgentMessage[]): AgentMessage[] {
 	if (start !== -1) return tail.slice(start);
 	// One question's answer, approvals and all, can run longer: then it's the question, and its latest steps that fit, whole.
 	const question = messages.findLastIndex((m) => m.role === "user");
-	let from = messages.length - (MAX_AGENT_MESSAGES - 1);
+	let from = Math.max(0, messages.length - (MAX_AGENT_MESSAGES - 1));
 	while (from < messages.length && messages[from]!.role !== "assistant") from++;
 	return [...(question === -1 ? [] : [messages[question]!]), ...messages.slice(from)];
 }

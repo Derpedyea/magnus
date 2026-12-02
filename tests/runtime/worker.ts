@@ -41,16 +41,33 @@ let pushStatus = 201;
 let pushEndless = false;
 
 /** One answer of the mail agent's model: what it says, and the tools it calls. */
-export type AgentStep = { content?: string; calls?: { name: string; args: unknown }[] };
+export type AgentStep =
+	| {
+			content?: string;
+			finishReason?: string;
+			calls?: { id?: string; name: string; args: unknown }[];
+			/** Simulates a session ending or a mailbox entering restore while the model is thinking. */
+			revokeUser?: string;
+			markRestoring?: string;
+	  }
+	| "fail"
+	| "garbage";
 /**
  * What the stand-in models answer: Clef's probability of spam, the deep model's category, whether every rule's AI
  * condition matches, and the mail agent's answers in turn (then "Done."). "fail" throws; "garbage" is off-schema.
  */
-type ModelAnswers = { quick: number | Record<MailCategory, number> | "fail" | "garbage"; deep: MailCategory | "fail" | "echo"; rules: boolean | "fail" | "garbage"; agent: AgentStep[] };
+type ModelAnswers = {
+	quick: number | Record<MailCategory, number> | "fail" | "garbage";
+	deep: MailCategory | "fail" | "echo";
+	rules: boolean | "fail" | "garbage" | "empty" | { rule: number; match: boolean; reason: string }[];
+	agent: AgentStep[];
+};
 const ANSWERS: ModelAnswers = { quick: 0, deep: "personal", rules: true, agent: [] };
 let answers = ANSWERS;
 /** Each model call, its inputs as JSON. */
 let modelCalls: { model: string; inputs: string }[] = [];
+/** Active D1 directory for agent step hooks (session revocation / restoring mid-turn). */
+let activeDirectory: D1Database | null = null;
 
 // Answer in each provider's shape, so the parsing is what production runs.
 const models: Models = {
@@ -67,12 +84,22 @@ const models: Models = {
 		if (model === AGENT_MODEL && "tools" in inputs) {
 			const [step = { content: "Done." }, ...rest] = answers.agent;
 			answers = { ...answers, agent: rest };
-			const calls = step.calls?.map((c, i) => ({ id: `call-${modelCalls.length}-${i}`, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } }));
-			return { choices: [{ message: { role: "assistant", content: step.content ?? "", ...(calls ? { tool_calls: calls } : {}) }, finish_reason: calls ? "tool_calls" : "stop" }] };
+			if (step === "fail") throw new Error("Injected model failure: secret mail text");
+			if (step === "garbage") return { choices: [] };
+			if (step.revokeUser && activeDirectory) {
+				await activeDirectory.prepare("DELETE FROM auth_sessions WHERE userId = ?1").bind(step.revokeUser).run();
+			}
+			if (step.markRestoring && activeDirectory) {
+				await activeDirectory.prepare("UPDATE mailboxes SET restoring_until = ?2 WHERE id = ?1").bind(step.markRestoring, Date.now() + 600_000).run();
+			}
+			const calls = step.calls?.map((c, i) => ({ id: c.id ?? `call-${modelCalls.length}-${i}`, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } }));
+			return { choices: [{ message: { role: "assistant", content: step.content ?? "", ...(calls ? { tool_calls: calls } : {}) }, finish_reason: step.finishReason ?? (calls ? "tool_calls" : "stop") }] };
 		}
 		if (model === RULES_MODEL) {
 			if (answers.rules === "fail") throw new Error("Injected model failure");
 			if (answers.rules === "garbage") return { choices: [{ message: { role: "assistant", content: "Yes to all of them" } }] };
+			if (answers.rules === "empty") return { choices: [{ message: { role: "assistant", content: JSON.stringify({ answers: [] }) } }] };
+			if (Array.isArray(answers.rules)) return { choices: [{ message: { role: "assistant", content: JSON.stringify({ answers: answers.rules }) } }] };
 			const { conditions } = z.object({ conditions: z.array(z.unknown()) }).parse(JSON.parse(z.object({ messages: z.array(z.object({ content: z.string() })) }).parse(inputs).messages[1]!.content));
 			const content = JSON.stringify({ answers: conditions.map((_, i) => ({ rule: i + 1, match: answers.rules, reason: `Answer ${i + 1}` })) });
 			return { choices: [{ message: { role: "assistant", content } }] };
@@ -178,6 +205,7 @@ const JobSchema = z.object({
 
 // Real storage throughout. Only the provider, queue handoff, and explicit failure/race points are controlled.
 function controlled(env: Env): Env {
+	activeDirectory = env.DIRECTORY;
 	const MAIL = new Proxy(env.MAIL, {
 		get(target, property) {
 			if (property === "get") return async (...args: Parameters<R2Bucket["get"]>) => {
