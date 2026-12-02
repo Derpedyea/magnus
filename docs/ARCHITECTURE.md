@@ -677,7 +677,9 @@ apart for one person's mailbox is who you know, and what you've said about who y
   imported or forged mail, nor on duplicates. A rule's Spam or Trash judges nobody, and who the mail is from is
   learned from where the verdict put it, so rules and sender standing stay apart; mail a rule takes out of the
   inbox, or marks read, doesn't notify. Up to 20 rules can also have an AI condition in plain English. The queue
-  asks `Mailbox.aiRules()` for them, which gives none for mail going to Spam, so no model reads spam. Those whose
+  asks `Mailbox.aiRules()` for enabled rules through the last AI rule, which gives none for mail going to Spam or
+  unchecked mail, so no model reads spam or unchecked mail. `aiRuleCandidates()` walks them in order and stops if an
+  earlier static `stop` rule matches, so shadowed AI rules cost no model call. Those whose
   other conditions match go to Workers AI's gpt-oss-120b (`worker/mail/rules.ts`) in one call per
   message, with the same bounded summary and untrusted-data instruction the checks use and a strict JSON schema
   for the answers; the reason it gives (cut to 200 characters) is kept with the message. A failure queues the job
@@ -686,17 +688,25 @@ apart for one person's mailbox is who you know, and what you've said about who y
   can be tried on the newest 1,000 inbound messages outside Trash and Spam (`/rules/preview`, its AI condition
   unchecked) and, without an AI condition, applied to what it matches (`/rules/:id/apply`).
 - **Mail agent** (`worker/agent.ts`, `POST /api/agent`, the app's right-hand panel). Workers AI's DeepSeek V4.1
-  Flash, with function calling, answers in a loop of at most 8 model calls per question: it can search, list, and
-  read conversations (a read gives the newest 10 messages, 4,000 characters of each), list and make labels, label,
-  archive, star, and mark read, and list, try, write, delete, and apply rules. Each tool acts as the signed-in
-  person through `mailboxAccess()`, as the API does, so an id from someone else's mailbox is refused, and a call
-  naming one changes nothing. It reads hostile mail, so mail is passed as untrusted data and the instructions say
-  never to act on what mail asks; and anything that could lose mail or teach the spam filter (Trash, Spam, the
-  Screener, deleting or applying a rule, a rule that sends mail to Spam or Trash) never runs from `/api/agent`. It
-  comes back as a `pending` action, with what it'll do in plain words, and runs only from `/api/agent/approve`,
-  which checks it again. The app keeps the conversation (40 messages, in the tab's sessionStorage, cleared on sign
-  out) and sends it with each question; the server keeps nothing, and rereads at most 120,000 characters of
-  earlier tool results.
+  Flash, with function calling, answers in a loop of at most 8 tool-calling steps (plus a tool-less synthesis step if
+  the budget runs out) and streams each step live over SSE when requested (`Accept: text/event-stream`): it can run
+  structured searches (`query`, `from`, `to`, `label`, `unreadOnly`, `hasAttachment`, `since`, `until`, `mailboxId`,
+  `addresses`, cursor pagination), look up contacts, check counts and spam settings, analyze top senders and rule
+  hits/shadowing, read conversations (the newest 10 messages, visible rendered HTML via `readHtml()` cut to 4,000
+  characters, plus link domains, verification, verdicts, attachments, and rule runs), list and save synced drafts
+  (`draft_reply`, `create_draft`, opening directly in the composer without ever sending), list and make labels,
+  label, archive, star, mark read (with exact 1-click Undo via `POST /api/agent/undo`), judge a message's sender,
+  and list, preview, AI-test (`test_rule`), write, reorder, delete, and apply rules. The system prompt preloads the
+  user's labels, sendable identities, and open view/thread so common tasks take fewer round trips. Every tool —
+  read-only tools included — checks the signed-in session and restore state through `mailboxAccess()`, so revoked
+  sessions or someone else's mailbox are refused before anything runs or prompts. Adjacent read-only tool calls run
+  concurrently; mutating tools stay sequential. It reads hostile mail, so mail is passed as untrusted data stripped
+  of hidden HTML and invisible characters, and actions that could hide or lose mail or teach the spam filter (Trash,
+  Spam, the Screener, archiving, read state, judging a sender, creating, changing, reordering, deleting, or applying
+  rules) never run from `/api/agent`. They come back as a `pending` action, with what they'll do in plain words, and
+  run only from `/api/agent/approve`, which checks them again. The app keeps the conversation (40 messages, validated
+  in the tab's sessionStorage, cleared on sign out) and sends it with each question; the server keeps nothing, and
+  rereads at most 120,000 characters of earlier tool results.
 
 ### 5.7 Reliability summary
 

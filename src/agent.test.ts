@@ -1,5 +1,7 @@
+import type { AgentMessage } from "#shared";
+import { MAX_AGENT_MESSAGES } from "#shared/schemas";
 import { describe, expect, it } from "vitest";
-import { parseSavedChat } from "./agent";
+import { parseSavedChat, recent } from "./agent";
 
 describe("parseSavedChat", () => {
 	it.each([
@@ -29,5 +31,24 @@ describe("parseSavedChat", () => {
 			waiting: false,
 			error: null,
 		});
+	});
+});
+
+describe("recent", () => {
+	it("preserves prior context when a user follow-up arrives after a long tool sequence", () => {
+		const messages: AgentMessage[] = [{ role: "user", content: "Sort my inbox" }];
+		for (let i = 0; i < 25; i++) {
+			messages.push({ role: "assistant", content: "", toolCalls: [{ id: `c${i}`, name: "list_threads", arguments: "{}" }] });
+			messages.push({ role: "tool", toolCallId: `c${i}`, name: "list_threads", content: "{}", summary: `Step ${i}` });
+		}
+		messages.push({ role: "assistant", content: "Done with batch 1." });
+		messages.push({ role: "user", content: "go on" });
+
+		const trimmed = recent(messages);
+		expect(trimmed.length).toBeLessThanOrEqual(MAX_AGENT_MESSAGES);
+		expect(trimmed[0]).toEqual({ role: "user", content: "Sort my inbox" });
+		expect(trimmed[1]?.role).toBe("assistant");
+		expect(trimmed.at(-2)).toEqual({ role: "assistant", content: "Done with batch 1." });
+		expect(trimmed.at(-1)).toEqual({ role: "user", content: "go on" });
 	});
 });

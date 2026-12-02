@@ -37,6 +37,7 @@ import { noteBody } from "#shared/markdown";
 import {
 	AgentApproveSchema,
 	AgentRequestSchema,
+	AgentUndoSchema,
 	ComposeSchema,
 	CreateLabelSchema,
 	JudgeSchema,
@@ -58,7 +59,7 @@ import { DraftSchema } from "#shared/drafts";
 import { ImportQuerySchema, MAX_IMPORT_BYTES } from "#shared/import";
 import { ProtonAnswerSchema, ProtonJobRefSchema, ProtonStartSchema } from "#shared/proton-export";
 import { admin } from "./admin";
-import { type Agent, AgentError, approveAction, converse } from "./agent";
+import { type Agent, AgentError, approveAction, converse, undoAction } from "./agent";
 import { auth, currentUser, endReplacedSession, googleEnabled } from "./auth";
 import { CloudflareError } from "./cloudflare";
 import { getCustomHotkeys, getSendIdentities, getUserMailboxes, mailboxAccess, mailboxesRestoring, type Reader, resolveRecipient, setCustomHotkeys, setSignature } from "./directory";
@@ -211,6 +212,7 @@ async function agentFor(c: Context<AppEnv>): Promise<Agent> {
 			const added = await addLabel(c, undefined, { name, parent, color: null });
 			return "error" in added ? { error: added.error } : added;
 		},
+		notifyDrafts: (mailboxId) => draftsChanged(c, mailboxId),
 	};
 }
 
@@ -322,11 +324,33 @@ const views = new Hono<AppEnv>()
 
 	/**
 	 * The mail agent's answer to the conversation so far, which the app keeps and sends whole. It acts as the person, and
-	 * what needs their approval comes back as `pending`, not done.
+	 * what needs their approval comes back as `pending`, not done. Streams SSE events when `Accept: text/event-stream`
+	 * is requested so tool progress appears live in the panel.
 	 */
 	.post("/agent", zValidator("json", AgentRequestSchema), async (c) => {
+		const agent = await agentFor(c);
+		const body = c.req.valid("json");
+		if (c.req.header("Accept")?.includes("text/event-stream")) {
+			const encoder = new TextEncoder();
+			const stream = new ReadableStream({
+				async start(controller) {
+					const send = (event: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+					try {
+						await converse(agent, body, send);
+						send({ type: "done" });
+					} catch (error) {
+						send({ type: "error", error: error instanceof AgentError ? error.message : "Internal error" });
+					} finally {
+						controller.close();
+					}
+				},
+			});
+			return new Response(stream, {
+				headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+			});
+		}
 		try {
-			return c.json(await converse(await agentFor(c), c.req.valid("json")));
+			return c.json(await converse(agent, body));
 		} catch (error) {
 			if (error instanceof AgentError) return c.json({ error: error.message }, 502);
 			throw error;
@@ -334,7 +358,13 @@ const views = new Hono<AppEnv>()
 	})
 
 	/** Does what the agent asked to and the person approved, checked again first. The app then asks the agent to go on. */
-	.post("/agent/approve", zValidator("json", AgentApproveSchema), async (c) => c.json({ message: await approveAction(await agentFor(c), c.req.valid("json").action) }));
+	.post("/agent/approve", zValidator("json", AgentApproveSchema), async (c) => c.json({ message: await approveAction(await agentFor(c), c.req.valid("json").action) }))
+
+	/** Reverts a reversible mutation (modify_threads or mark_read) using its captured per-message deltas. */
+	.post("/agent/undo", zValidator("json", AgentUndoSchema), async (c) => {
+		const result = await undoAction(await agentFor(c), c.req.valid("json").undo);
+		return "error" in result ? c.json({ error: result.error }, 409) : c.json(result);
+	});
 
 // ─── Mailbox-scoped routes ──────────────────────────────────────────────────
 

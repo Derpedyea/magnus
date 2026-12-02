@@ -1,4 +1,4 @@
-import { type Address, type CustomHotkeys, formatScope, type LabelChange, type LabelDef, type MailSettings, type RuleInput, type StepId } from "#shared";
+import { type Address, type AgentReply, type AgentStreamEvent, type CustomHotkeys, formatScope, type LabelChange, type LabelDef, type MailSettings, type RuleInput, type StepId } from "#shared";
 import { adminClient, emailOTPClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/client";
 import { hc, type InferRequestType, parseResponse } from "hono/client";
@@ -174,8 +174,43 @@ export const api = {
 	enablePush: (json: Json<typeof client.push.$put>) => parseResponse(client.push.$put({ json })),
 	disablePush: () => parseResponse(client.push.$delete()),
 	/** The mail agent's answer to the conversation so far (src/agent.ts). */
-	agent: (json: Json<typeof client.agent.$post>) => parseResponse(client.agent.$post({ json })),
-	approveAgent: (action: Json<typeof client.agent.approve.$post>["action"]) => parseResponse(client.agent.approve.$post({ json: { action } })),
+	agent: (json: Json<typeof client.agent.$post>, signal?: AbortSignal) => parseResponse(client.agent.$post({ json }, signal ? { init: { signal } } : undefined)),
+	/** Streams incremental assistant and tool messages live over SSE from POST /api/agent. */
+	agentStream: async (json: Json<typeof client.agent.$post>, onEvent: (event: AgentStreamEvent) => void, signal?: AbortSignal): Promise<void> => {
+		const res = await fetch("/api/agent", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+			body: JSON.stringify(json),
+			signal,
+		});
+		if (!res.ok) throw new ApiError(await failureMessage(res), res.status);
+		if (!res.headers.get("Content-Type")?.includes("text/event-stream") || !res.body) {
+			const reply = (await res.json()) as AgentReply;
+			for (const message of reply.messages) onEvent({ type: "message", message });
+			if (reply.pending) onEvent({ type: "pending", pending: reply.pending });
+			onEvent({ type: "done" });
+			return;
+		}
+		const reader = res.body.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			for (let sep = buffer.indexOf("\n\n"); sep !== -1; sep = buffer.indexOf("\n\n")) {
+				const frame = buffer.slice(0, sep);
+				buffer = buffer.slice(sep + 2);
+				for (const line of frame.split("\n")) {
+					if (!line.startsWith("data: ")) continue;
+					onEvent(JSON.parse(line.slice(6)) as AgentStreamEvent);
+				}
+			}
+		}
+	},
+	approveAgent: (action: Json<typeof client.agent.approve.$post>["action"], signal?: AbortSignal) =>
+		parseResponse(client.agent.approve.$post({ json: { action } }, signal ? { init: { signal } } : undefined)),
+	undoAgent: (undo: Json<typeof client.agent.undo.$post>["undo"]) => parseResponse(client.agent.undo.$post({ json: { undo } })),
 };
 
 /** First run: prove ownership with a Cloudflare token, then become the first admin (and get signed in). */

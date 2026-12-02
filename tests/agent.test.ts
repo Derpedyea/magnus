@@ -1,4 +1,4 @@
-import type { AgentReply, PendingAction, RuleInput } from "#shared";
+import type { AgentReply, AgentStreamEvent, AgentUndo, IngestInput, PendingAction, RuleInput } from "#shared";
 import { r2Keys } from "#shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AGENT_MODEL, forModel } from "../worker/agent";
@@ -20,8 +20,8 @@ describe("Mail agent", () => {
 		return { status: response.status, body: await response.json() };
 	}
 	const box = (mailboxId: string) => f.env.MAILBOX.getByName(mailboxId);
-	async function deliver(mailboxId: string, id: string, subject: string) {
-		return ((await box(mailboxId).ingest({ ...inbound(mailboxId, id), subject })) as { threadId: string }).threadId;
+	async function deliver(mailboxId: string, id: string, subject: string, extra: Partial<IngestInput> = {}) {
+		return ((await box(mailboxId).ingest({ ...inbound(mailboxId, id), subject, ...extra })) as { threadId: string }).threadId;
 	}
 	const labelsOf = async (mailboxId: string, threadId: string) => (await box(mailboxId).getThread(threadId))?.messages[0]?.labels.toSorted();
 	const ask = (content: string) => request("/agent", { messages: [{ role: "user", content }] });
@@ -439,6 +439,181 @@ describe("Mail agent", () => {
 		const failed = await ask("Crash");
 		expect(failed.status).toBe(502);
 		expect(JSON.stringify(failed.body)).not.toContain("secret mail text");
+	});
+
+	it("supports structured search_mail filters, search_contacts, and preloads labels, identities, and view context", async () => {
+		await box(ids.alice).addLabelDefs([{ key: "work", name: "Work", parent: null, color: null }]);
+		const t1 = await deliver(ids.alice, "s1", "Q4 Report", {
+			from: { address: "sarah@acme.test", name: "Sarah Chen" },
+			date: Date.parse("2026-11-10T10:00:00Z"),
+			receivedAt: Date.parse("2026-11-10T10:00:00Z"),
+			attachments: [{ id: "a1", filename: "q4.pdf", contentType: "application/pdf", size: 500, contentId: null, inline: false, link: null, r2Key: r2Keys.attachment(ids.alice, "s1", "a1") }],
+		});
+		await deliver(ids.alice, "s2", "Old note", {
+			from: { address: "sarah@acme.test", name: "Sarah Chen" },
+			date: Date.parse("2026-10-01T10:00:00Z"),
+			receivedAt: Date.parse("2026-10-01T10:00:00Z"),
+		});
+		await f.control.setModels({
+			agent: [
+				{
+					calls: [
+						{ name: "search_contacts", args: { query: "sarah" } },
+						{ name: "search_mail", args: { from: "sarah", hasAttachment: true, since: "2026-11-01", until: "2026-11-15", unreadOnly: true } },
+					],
+				},
+				{ content: "Found Sarah's Q4 Report." },
+			],
+		});
+
+		const { status, body } = (await request("/agent", {
+			messages: [{ role: "user", content: "Find unread attachments from Sarah in November" }],
+			context: { view: "inbox" },
+		})) as { status: number; body: AgentReply };
+		expect(status).toBe(200);
+		const tools = body.messages.filter((m) => m.role === "tool");
+		expect(JSON.parse(tools[0]!.content).contacts).toEqual([{ address: "sarah@acme.test", name: "Sarah Chen", sentTo: false }]);
+		expect(JSON.parse(tools[1]!.content).threads.map((t: { threadId: string }) => t.threadId)).toEqual([t1]);
+
+		const calls = (await f.control.state()).modelCalls.filter((c) => c.model === AGENT_MODEL && "tools" in JSON.parse(c.inputs)).map((c) => JSON.parse(c.inputs));
+		const systemPrompt: string = calls[0].messages[0].content;
+		expect(systemPrompt).toContain('"key":"work"');
+		expect(systemPrompt).toContain('"canSend":true');
+		expect(systemPrompt).toContain("They are currently viewing: inbox");
+	});
+
+	it("drafts replies and new emails persisted in D1 with signatures, and lists drafts", async () => {
+		await f.env.DIRECTORY.prepare("INSERT INTO signatures (user_id, address, text, markdown) VALUES ('alice', 'alice@example.com', 'Best, Alice', 1)").run();
+		const threadId = await deliver(ids.alice, "d1", "Project kickoff", {
+			from: { address: "partner@outside.test", name: "Pat" },
+			to: [{ address: "alice@example.com" }, { address: "team@outside.test" }],
+			text: "Can we meet Tuesday?",
+		});
+		await f.control.setModels({
+			agent: [
+				{
+					calls: [
+						{ name: "draft_reply", args: { mailboxId: ids.alice, threadId, replyAll: true, body: "Tuesday at 2pm works great!" } },
+						{ name: "create_draft", args: { mailboxId: ids.alice, to: [{ address: "friend@outside.test" }], subject: "Coffee?", body: "Free Friday?" } },
+					],
+				},
+				{ calls: [{ name: "list_drafts", args: {} }] },
+				{ content: "Saved both drafts." },
+			],
+		});
+
+		const { status, body } = (await ask("Draft a reply-all and a coffee email")) as { status: number; body: AgentReply };
+		expect(status).toBe(200);
+		const toolMsgs = body.messages.filter((m) => m.role === "tool");
+		const replyDraftId = JSON.parse(toolMsgs[0]!.content).draftId as string;
+		expect(toolMsgs[0]).toMatchObject({ summary: "Drafted reply to “Project kickoff”", drafts: [{ id: replyDraftId, subject: "Re: Project kickoff" }] });
+		expect(JSON.parse(toolMsgs[2]!.content).drafts).toHaveLength(2);
+
+		const draftRes = await f.worker.fetch(`https://magnus.test/api/drafts/${replyDraftId}`, { headers: { Cookie: cookie } });
+		expect(draftRes.status).toBe(200);
+		const saved = (await draftRes.json()) as { content: { from: string; to: { address: string }[]; cc: { address: string }[]; subject: string; text: string; replyToMessageId?: string } };
+		expect(saved.content.from).toBe("alice@example.com");
+		expect(saved.content.to).toEqual([{ address: "partner@outside.test", name: "Pat" }]);
+		expect(saved.content.cc).toEqual([{ address: "team@outside.test" }]);
+		expect(saved.content.replyToMessageId).toBe("d1");
+		expect(saved.content.text).toContain("Tuesday at 2pm works great!");
+		expect(saved.content.text).toContain("-- \nBest, Alice");
+		expect(saved.content.text).toContain("> Can we meet Tuesday?");
+	});
+
+	it("tests AI rules against real messages via test_rule and reports sender/rule analytics via analyze_mailbox", async () => {
+		await deliver(ids.alice, "n1", "Weekly digest 1", { from: { address: "news@digest.test", name: "Digest" } });
+		const t2 = await deliver(ids.alice, "n2", "Weekly digest 2", { from: { address: "news@digest.test", name: "Digest" } });
+		await box(ids.alice).modifyThreads({ threadIds: [t2], remove: ["inbox"] });
+		await box(ids.alice).createRule({ name: "Stop all", enabled: true, match: "all", conditions: [{ field: "subject", op: "contains", value: "digest" }], ai: null, actions: [{ do: "star" }], stop: true }, "user");
+		await box(ids.alice).createRule({ name: "Duplicate", enabled: true, match: "all", conditions: [{ field: "subject", op: "contains", value: "digest" }], ai: null, actions: [{ do: "mark-read" }], stop: false }, "user");
+
+		await f.control.setModels({
+			rules: true,
+			agent: [
+				{
+					calls: [
+						{ name: "analyze_mailbox", args: { mailboxId: ids.alice } },
+						{ name: "test_rule", args: { mailboxId: ids.alice, rule: { name: "Digests", conditions: [{ field: "from", op: "contains", value: "digest.test" }], ai: "A newsletter digest", actions: [{ do: "skip-inbox" }] }, limit: 2 } },
+					],
+				},
+				{ content: "Analyzed and tested." },
+			],
+		});
+
+		const { body } = (await ask("Analyze my mailbox and test a digest AI rule")) as { body: AgentReply };
+		const [analysisMsg, testMsg] = body.messages.filter((m) => m.role === "tool");
+		const analysis = JSON.parse(analysisMsg!.content);
+		expect(analysis.topSenders[0]).toMatchObject({ address: "news@digest.test", total: 2, inInbox: 1, archived: 1 });
+		expect(analysis.rules).toMatchObject([
+			{ name: "Stop all", hits: 0, shadowedBy: null },
+			{ name: "Duplicate", hits: 0, shadowedBy: "Stop all" },
+		]);
+		const tested = JSON.parse(testMsg!.content);
+		expect(tested).toMatchObject({ tested: 2, matched: 2 });
+		expect(tested.results[0]).toMatchObject({ staticMatch: true, aiMatch: true, aiReason: "Answer 1", wouldMatch: true });
+	});
+
+	it("captures exact Undo deltas for reversible mutations, streams SSE events, and synthesizes at the step limit", async () => {
+		await box(ids.alice).addLabelDefs([{ key: "keep", name: "Keep", parent: null, color: null }, { key: "receipts", name: "Receipts", parent: null, color: null }]);
+		const threadId = await deliver(ids.alice, "u1", "Receipt");
+		await box(ids.alice).modifyThreads({ threadIds: [threadId], add: ["keep"] });
+		await f.control.setModels({
+			agent: [
+				{ calls: [{ name: "modify_threads", args: { threads: [{ mailboxId: ids.alice, threadId }], add: ["receipts"], remove: [] } }] },
+				{ calls: [{ name: "mark_read", args: { threads: [{ mailboxId: ids.alice, threadId }], read: true } }] },
+			],
+		});
+
+		// Request with Accept: text/event-stream to verify SSE streaming harness.
+		const res = await f.worker.fetch("https://magnus.test/api/agent", {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json", Accept: "text/event-stream" },
+			body: JSON.stringify({ messages: [{ role: "user", content: "Label as receipts and mark read" }] }),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Content-Type")).toContain("text/event-stream");
+		const events = (await res.text())
+			.split("\n\n")
+			.filter((frame) => frame.startsWith("data: "))
+			.map((frame) => JSON.parse(frame.slice(6)) as AgentStreamEvent);
+		expect(events.at(-1)).toEqual({ type: "done" });
+		const streamedTools = events.flatMap((e) => (e.type === "message" && e.message.role === "tool" ? [e.message] : []));
+		expect(streamedTools).toHaveLength(1);
+		expect(await labelsOf(ids.alice, threadId)).toEqual(["inbox", "keep", "receipts"]);
+
+		// Approve mark_read and check it also returns an exact Undo payload.
+		const pending = events.find((e) => e.type === "pending");
+		expect(pending?.type === "pending" && pending.pending.name).toBe("mark_read");
+		const approved = (await request("/agent/approve", { action: pending?.type === "pending" ? pending.pending : null })) as { status: number; body: { message: Extract<AgentReply["messages"][number], { role: "tool" }> } };
+		expect(approved.status).toBe(200);
+		expect((await box(ids.alice).getThread(threadId))?.messages[0]?.isRead).toBe(true);
+
+		// Undo modify_threads: removes `receipts`, preserves pre-existing `keep` and `inbox`!
+		const labelUndo = streamedTools[0]!.undo as AgentUndo;
+		const readUndo = approved.body.message.undo as AgentUndo;
+		expect(await request("/agent/undo", { undo: labelUndo })).toEqual({ status: 200, body: { restored: 1 } });
+		expect(await labelsOf(ids.alice, threadId)).toEqual(["inbox", "keep"]);
+		// Undo mark_read: restores unread state!
+		expect(await request("/agent/undo", { undo: readUndo })).toEqual({ status: 200, body: { restored: 1 } });
+		expect((await box(ids.alice).getThread(threadId))?.messages[0]?.isRead).toBe(false);
+
+		// Unauthorized mailbox in undo is refused.
+		const badUndo: AgentUndo = { label: "Bad", mailboxes: [{ mailboxId: ids.bob, deltas: [{ messageId: "u1", add: ["inbox"] }] }] };
+		expect(await request("/agent/undo", { undo: badUndo })).toEqual({ status: 409, body: { error: "None of their mailboxes has that id" } });
+
+		// Reaching MAX_STEPS (8) triggers a tool-less synthesis turn (`tool_choice: "none"`).
+		await f.control.setModels({
+			agent: [
+				...Array.from({ length: 8 }, () => ({ calls: [{ name: "get_counts", args: {} }] })),
+				{ content: "Here is what I gathered so far." },
+			],
+		});
+		const synth = (await ask("Do lots of checks")) as { status: number; body: AgentReply };
+		expect(synth.status).toBe(200);
+		expect(synth.body.messages.at(-1)).toEqual({ role: "assistant", content: "Here is what I gathered so far." });
+		const lastCall = (await f.control.state()).modelCalls.filter((c) => c.model === AGENT_MODEL && "tools" in JSON.parse(c.inputs)).at(-1)!;
+		expect(JSON.parse(lastCall.inputs).tool_choice).toBe("none");
 	});
 });
 
