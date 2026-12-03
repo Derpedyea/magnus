@@ -39,7 +39,7 @@ import {
 	type User,
 	type Verdict,
 } from "#shared";
-import type { Draft } from "#shared/drafts";
+import { type Draft, DraftSchema } from "#shared/drafts";
 import {
 	AddressSchema,
 	AgentRequestSchema,
@@ -48,10 +48,15 @@ import {
 	LabelNameSchema,
 	MAX_AGENT_ARGUMENTS,
 	MAX_AGENT_TEXT,
+	MAX_RECIPIENTS,
+	MAX_UNDO_DELTAS,
+	MAX_UNDO_LABEL,
+	MAX_UNDO_MAILBOXES,
 	MarkReadSchema,
 	ModifyThreadsSchema,
 	RuleInputSchema,
 	RuleOrderSchema,
+	spaceControls,
 } from "#shared/schemas";
 import { z } from "zod";
 import { mailboxAccess, type Reader } from "./directory";
@@ -385,8 +390,19 @@ const TOOLS: Record<string, AgentTool> = {
 			if (!target) throw new ToolError("There's no such message in that conversation");
 			const identity = pickIdentity(agent, mailboxId, requestedFrom, target, detail.thread.addresses);
 			const own = new Set(mailboxAddresses(agent, mailboxId));
-			const to = target.direction === "out" ? (target.to.length ? target.to : target.cc) : target.replyTo.length ? target.replyTo : [target.from];
-			if (to.length === 0) throw new ToolError("Could not determine who to reply to");
+			let to: Address[];
+			let bcc: Address[] = [];
+			if (target.direction === "out") {
+				if (target.to.length) to = target.to;
+				else if (target.cc.length) to = target.cc;
+				else {
+					to = [];
+					bcc = target.bcc;
+				}
+			} else {
+				to = target.replyTo.length ? target.replyTo : [target.from];
+			}
+			if (to.length === 0 && bcc.length === 0) throw new ToolError("Could not determine who to reply to");
 			const toSet = new Set(to.map((a) => a.address.toLowerCase()));
 			const cc = replyAll
 				? [...target.to, ...target.cc].filter((a) => {
@@ -402,7 +418,7 @@ const TOOLS: Record<string, AgentTool> = {
 				from: identity.address,
 				to,
 				cc,
-				bcc: [],
+				bcc,
 				subject,
 				text: `${body}${signature}${quoted}`,
 				attachments: [],
@@ -410,9 +426,17 @@ const TOOLS: Record<string, AgentTool> = {
 			};
 			const saved = await persistDraft(agent, draft);
 			return {
-				content: { draftId: saved.id, mailboxId, from: identity.address, to: to.map(address), cc: cc.map(address), subject: draft.subject },
+				content: {
+					draftId: saved.id,
+					mailboxId,
+					from: saved.content.from,
+					to: saved.content.to.map(address),
+					cc: saved.content.cc.map(address),
+					...(saved.content.bcc.length > 0 ? { bcc: saved.content.bcc.map(address) } : {}),
+					subject: saved.content.subject,
+				},
 				summary: `Drafted reply to “${clean(detail.thread.subject, 80) || "(no subject)"}”`,
-				drafts: [{ id: saved.id, mailboxId, to: to.slice(0, 3), subject: draft.subject }],
+				drafts: [{ id: saved.id, mailboxId, to: saved.content.to.slice(0, 3), subject: saved.content.subject }],
 			};
 		},
 	}),
@@ -513,11 +537,12 @@ const TOOLS: Record<string, AgentTool> = {
 			}
 			const { content, found } = await changeThreads(agent, threads, (stub, threadIds) => stub.modifyThreads({ threadIds, add, remove, define }));
 			const label = `${capitalize(await changes(agent, add, remove, true))} · ${count(found.length, "conversation")}`;
+			const undo = buildUndo(label, undoMailboxes);
 			return {
 				content,
 				summary: label,
 				threads: await peek(agent, found),
-				...(undoMailboxes.length > 0 ? { undo: { label, mailboxes: undoMailboxes } } : {}),
+				...(undo ? { undo } : {}),
 			};
 		},
 	}),
@@ -578,11 +603,12 @@ const TOOLS: Record<string, AgentTool> = {
 			}
 			const { content, found } = await changeThreads(agent, threads, (stub, threadIds) => stub.markRead({ threadIds, read }));
 			const label = `Marked ${read ? "read" : "unread"} · ${count(found.length, "conversation")}`;
+			const undo = buildUndo(label, undoMailboxes);
 			return {
 				content,
 				summary: label,
 				threads: await peek(agent, found),
-				...(undoMailboxes.length > 0 ? { undo: { label, mailboxes: undoMailboxes } } : {}),
+				...(undo ? { undo } : {}),
 			};
 		},
 	}),
@@ -1218,11 +1244,34 @@ function quoteMessage(m: Pick<ThreadMessage, "date" | "from" | "text">): string 
 	return `\n\nOn ${when}, ${escapeMarkdown(m.from.name || m.from.address)} wrote:\n${quoted}`;
 }
 
+/** Builds an Undo payload guaranteed to satisfy AgentUndoSchema limits; omits Undo if too large to replay cleanly. */
+function buildUndo(label: string, mailboxes: { mailboxId: string; deltas: AgentUndoDelta[] }[]): AgentUndo | undefined {
+	if (mailboxes.length === 0 || mailboxes.length > MAX_UNDO_MAILBOXES) return undefined;
+	if (mailboxes.some((m) => m.deltas.length === 0 || m.deltas.length > MAX_UNDO_DELTAS)) return undefined;
+	return { label: cut(label, MAX_UNDO_LABEL), mailboxes };
+}
+
+function normalizeDraftAddress(a: Address): Address {
+	const name = a.name ? spaceControls(a.name).trim().slice(0, 200) : "";
+	return { address: a.address.trim().slice(0, 320), ...(name ? { name } : {}) };
+}
+
 async function persistDraft(agent: Agent, content: Draft) {
+	const normalized: Draft = {
+		...content,
+		from: content.from.trim().slice(0, 320),
+		to: content.to.slice(0, MAX_RECIPIENTS).map(normalizeDraftAddress),
+		cc: content.cc.slice(0, MAX_RECIPIENTS).map(normalizeDraftAddress),
+		bcc: content.bcc.slice(0, MAX_RECIPIENTS).map(normalizeDraftAddress),
+		subject: spaceControls(content.subject).slice(0, 998),
+		text: content.text.slice(0, 1_000_000),
+	};
+	const parsed = DraftSchema.safeParse(normalized);
+	if (!parsed.success) throw new ToolError("Could not save that draft: its fields aren't valid");
 	const id = crypto.randomUUID();
-	const saved = await saveDraft(agent.env.DIRECTORY, agent.reader, id, { revision: 0, changeId: crypto.randomUUID(), content }, Date.now());
+	const saved = await saveDraft(agent.env.DIRECTORY, agent.reader, id, { revision: 0, changeId: crypto.randomUUID(), content: parsed.data }, Date.now());
 	if (!saved) throw new ToolError("Could not save that draft");
-	agent.notifyDrafts?.(content.mailboxId);
+	agent.notifyDrafts?.(parsed.data.mailboxId);
 	return saved;
 }
 

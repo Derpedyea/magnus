@@ -203,6 +203,9 @@ export const AgentRequestSchema = z.object({
 export const AgentApproveSchema = z.object({ action: z.object({ id: AgentId, name: z.string().max(64), args: z.record(z.string(), z.unknown()) }) });
 
 /** Exact per-message delta to undo a reversible agent mutation (POST /api/agent/undo). */
+export const MAX_UNDO_LABEL = 200;
+export const MAX_UNDO_DELTAS = 2000;
+export const MAX_UNDO_MAILBOXES = 20;
 const UndoDeltaSchema = z.object({
 	messageId: AgentId,
 	add: z.array(labelOr(ADDABLE)).max(50).optional(),
@@ -211,8 +214,8 @@ const UndoDeltaSchema = z.object({
 });
 export const AgentUndoSchema = z.object({
 	undo: z.object({
-		label: z.string().max(200),
-		mailboxes: z.array(z.object({ mailboxId: AgentId, deltas: z.array(UndoDeltaSchema).min(1).max(500) })).min(1).max(20),
+		label: z.string().max(MAX_UNDO_LABEL),
+		mailboxes: z.array(z.object({ mailboxId: AgentId, deltas: z.array(UndoDeltaSchema).min(1).max(MAX_UNDO_DELTAS) })).min(1).max(MAX_UNDO_MAILBOXES),
 	}),
 });
 

@@ -1,7 +1,7 @@
 import type { AgentMessage } from "#shared";
 import { MAX_AGENT_MESSAGES } from "#shared/schemas";
 import { describe, expect, it } from "vitest";
-import { parseSavedChat, recent } from "./agent";
+import { markUndone, parseSavedChat, recent } from "./agent";
 
 describe("parseSavedChat", () => {
 	it.each([
@@ -50,5 +50,22 @@ describe("recent", () => {
 		expect(trimmed[1]?.role).toBe("assistant");
 		expect(trimmed.at(-2)).toEqual({ role: "assistant", content: "Done with batch 1." });
 		expect(trimmed.at(-1)).toEqual({ role: "user", content: "go on" });
+	});
+});
+
+describe("markUndone", () => {
+	it("marks the tool message undone and records the reversal in model-visible content", () => {
+		const updated = markUndone({
+			role: "tool",
+			toolCallId: "c1",
+			name: "modify_threads",
+			content: JSON.stringify({ changed: 1 }),
+			summary: "Labeled “Receipts” · 1 conversation",
+		});
+		expect(updated.undone).toBe(true);
+		expect(JSON.parse(updated.content)).toMatchObject({
+			undoneByUser: true,
+			previousResult: { changed: 1 },
+		});
 	});
 });

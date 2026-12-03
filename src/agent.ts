@@ -228,6 +228,20 @@ export async function approve(qc: QueryClient, context: AgentContext) {
 	await converse(qc, context);
 }
 
+/** Updates a tool message after a successful Undo so the model-visible history records the reversal too. */
+export function markUndone(message: Extract<AgentMessage, { role: "tool" }>): Extract<AgentMessage, { role: "tool" }> {
+	let previous: unknown;
+	try {
+		previous = JSON.parse(message.content);
+	} catch {
+		previous = message.content;
+	}
+	const note = "The user undid this action in the app, so its changes were reverted.";
+	let content = JSON.stringify({ undoneByUser: true, note, previousResult: previous });
+	if (content.length > 60_000) content = JSON.stringify({ undoneByUser: true, note });
+	return { ...message, content, undone: true };
+}
+
 /** Reverts a reversible mutation (modify_threads / mark_read) captured on a tool card. */
 export async function undo(qc: QueryClient, index: number): Promise<void> {
 	const target = agentChat.state.messages[index];
@@ -237,7 +251,7 @@ export async function undo(qc: QueryClient, index: number): Promise<void> {
 	if (at !== generation) return;
 	agentChat.setState((s) => ({
 		...s,
-		messages: s.messages.map((m, i) => (i === index && m.role === "tool" ? { ...m, undone: true } : m)),
+		messages: s.messages.map((m, i) => (i === index && m.role === "tool" ? markUndone(m) : m)),
 	}));
 	void qc.invalidateQueries({ queryKey: ["mail"] });
 }

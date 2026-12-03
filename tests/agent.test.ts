@@ -519,6 +519,47 @@ describe("Mail agent", () => {
 		expect(saved.content.text).toContain("Tuesday at 2pm works great!");
 		expect(saved.content.text).toContain("-- \nBest, Alice");
 		expect(saved.content.text).toContain("> Can we meet Tuesday?");
+
+		// Oversized sender display name (>200 chars) is normalized before saving so drafts never become unreadable.
+		const longNameThread = await deliver(ids.alice, "d-long", "Long name", {
+			from: { address: "long@outside.test", name: "N".repeat(260) },
+			text: "Hello",
+		});
+		// Bcc-only sent message preserves recipients in Bcc when replying rather than rejecting or exposing them in To.
+		const bccThread = ((await box(ids.alice).ingest({
+			...inbound(ids.alice, "d-bcc"),
+			from: { address: "alice@example.com", name: "Alice" },
+			to: [],
+			cc: [],
+			bcc: [{ address: "hidden1@outside.test" }, { address: "hidden2@outside.test" }],
+			subject: "Private update",
+			labels: ["sent"],
+			imported: { source: "upload", read: true, sent: true, addresses: ["alice@example.com"] },
+		})) as { threadId: string }).threadId;
+
+		await f.control.setModels({
+			agent: [
+				{
+					calls: [
+						{ name: "draft_reply", args: { mailboxId: ids.alice, threadId: longNameThread, body: "Thanks!" } },
+						{ name: "draft_reply", args: { mailboxId: ids.alice, threadId: bccThread, body: "Follow up" } },
+					],
+				},
+				{ calls: [{ name: "list_drafts", args: {} }] },
+				{ content: "Saved." },
+			],
+		});
+		const extra = (await ask("Draft both replies")) as { status: number; body: AgentReply };
+		expect(extra.status).toBe(200);
+		const extraTools = extra.body.messages.filter((m) => m.role === "tool");
+		const longDraftId = JSON.parse(extraTools[0]!.content).draftId as string;
+		const bccDraftId = JSON.parse(extraTools[1]!.content).draftId as string;
+		const longSaved = (await (await f.worker.fetch(`https://magnus.test/api/drafts/${longDraftId}`, { headers: { Cookie: cookie } })).json()) as { content: { to: { name?: string }[] } };
+		expect(longSaved.content.to[0]!.name?.length).toBe(200);
+		const bccSaved = (await (await f.worker.fetch(`https://magnus.test/api/drafts/${bccDraftId}`, { headers: { Cookie: cookie } })).json()) as { content: { to: unknown[]; bcc: { address: string }[] } };
+		expect(bccSaved.content.to).toEqual([]);
+		expect(bccSaved.content.bcc).toEqual([{ address: "hidden1@outside.test" }, { address: "hidden2@outside.test" }]);
+		expect(JSON.parse(extraTools[2]!.content).drafts.length).toBeGreaterThanOrEqual(4);
 	});
 
 	it("tests AI rules against real messages via test_rule and reports sender/rule analytics via analyze_mailbox", async () => {
