@@ -325,22 +325,12 @@ class Collector {
 	}
 }
 
-/** Max trailing URL fragment kept across TEXT_SLICE boundaries (enough for any hostname + userinfo/port). */
-const MAX_URL_CARRY = 4096;
-
 /** A plain-text body as it shows (no character references here), and the hosts of the links in it. */
 export function readText(text: string): Page {
 	const links = new Set<string>();
 	const shown = new Collector();
+	const scanChunks: string[] = [];
 	let scanned = 0;
-	let carry = "";
-	const scanSegment = (segment: string) => {
-		for (const m of segment.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
-			const host = linkHost(trimUrlPunctuation(m[0]));
-			if (host) links.add(host);
-			if (links.size >= MAX_LINKS) break;
-		}
-	};
 	for (let at = 0; at < text.length; ) {
 		let end = Math.min(at + TEXT_SLICE, text.length);
 		// Don't split a UTF-16 surrogate pair (e.g. astral \p{Cf} tag characters) across slice boundaries.
@@ -351,67 +341,61 @@ export function readText(text: string): Page {
 		const clean = stripInvisible(text.slice(at, end));
 		at = end;
 		shown.add(clean, false);
-		if (links.size < MAX_LINKS && scanned < MAX_LINK_SCAN) {
+		if (scanned < MAX_LINK_SCAN) {
 			const part = clean.slice(0, MAX_LINK_SCAN - scanned);
-			scanned += part.length;
-			const window = carry + part;
-			const more = at < text.length && scanned < MAX_LINK_SCAN;
-			if (!more) {
-				scanSegment(window);
-				carry = "";
-			} else {
-				const sep = lastSeparator(window);
-				if (sep >= 0) {
-					scanSegment(window.slice(0, sep + 1));
-					carry = trimCarry(window.slice(sep + 1));
-				} else {
-					carry = trimCarry(window);
-				}
+			if (part) {
+				scanChunks.push(part);
+				scanned += part.length;
 			}
 		}
 	}
-	if (carry && links.size < MAX_LINKS) scanSegment(carry);
+	if (scanChunks.length > 0) {
+		for (const m of scanChunks.join("").matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+			const host = linkHost(trimUrlPunctuation(m[0]));
+			if (host) links.add(host);
+			if (links.size >= MAX_LINKS) break;
+		}
+	}
 	return { text: shown.value(), links: [...links] };
 }
 
-function lastSeparator(text: string): number {
-	for (let i = text.length - 1; i >= 0; i--) {
-		if (/[\s<>"']/.test(text[i]!)) return i;
-	}
-	return -1;
-}
-
-function trimCarry(token: string): string {
-	const match = /https?:\/\//i.exec(token);
-	if (match) return token.slice(match.index, match.index + MAX_URL_CARRY);
-	// No scheme yet: at most 7 characters could be a partial "https:/" prefix.
-	return token.slice(-7);
-}
-
-function countChar(text: string, ch: string): number {
-	let n = 0;
-	for (let i = 0; i < text.length; i++) if (text[i] === ch) n++;
-	return n;
-}
-
-/** Strips trailing sentence punctuation from a plain-text URL while keeping balanced brackets (e.g. IPv6 hosts). */
+/** Strips trailing sentence punctuation from a plain-text URL in O(n) while keeping balanced brackets (e.g. IPv6 hosts). */
 function trimUrlPunctuation(raw: string): string {
-	let s = raw;
-	while (s.length > 0) {
-		const last = s.at(-1)!;
+	let openParen = 0;
+	let closeParen = 0;
+	let openBracket = 0;
+	let closeBracket = 0;
+	let openBrace = 0;
+	let closeBrace = 0;
+	for (let i = 0; i < raw.length; i++) {
+		switch (raw[i]) {
+			case "(": openParen++; break;
+			case ")": closeParen++; break;
+			case "[": openBracket++; break;
+			case "]": closeBracket++; break;
+			case "{": openBrace++; break;
+			case "}": closeBrace++; break;
+		}
+	}
+	let end = raw.length;
+	while (end > 0) {
+		const last = raw[end - 1]!;
 		if (/[.,;:!?'"”’»。]/.test(last)) {
-			s = s.slice(0, -1);
-		} else if (last === ")" && countChar(s, ")") > countChar(s, "(")) {
-			s = s.slice(0, -1);
-		} else if (last === "]" && countChar(s, "]") > countChar(s, "[")) {
-			s = s.slice(0, -1);
-		} else if (last === "}" && countChar(s, "}") > countChar(s, "{")) {
-			s = s.slice(0, -1);
+			end--;
+		} else if (last === ")" && closeParen > openParen) {
+			closeParen--;
+			end--;
+		} else if (last === "]" && closeBracket > openBracket) {
+			closeBracket--;
+			end--;
+		} else if (last === "}" && closeBrace > openBrace) {
+			closeBrace--;
+			end--;
 		} else {
 			break;
 		}
 	}
-	return s;
+	return end === raw.length ? raw : raw.slice(0, end);
 }
 
 /** Where a browser takes a link: http(s) only, with userinfo (`trusted.example@phish.example`) and IDNs resolved. */
@@ -501,7 +485,8 @@ function isZero(value: string | undefined, unitless = false): boolean {
 }
 
 function isParentRelativeSize(size: string): boolean {
-	return /^(?:inherit|smaller|larger)$/.test(size) || /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:em|ex|ch|ic|cap|lh|%)$/.test(size);
+	// Only units that resolve directly against the parent's font-size stay zero; `lh` resolves against line-height.
+	return /^(?:inherit|smaller|larger)$/.test(size) || /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:em|ex|ch|ic|cap|%)$/.test(size);
 }
 
 const NAMED: Record<string, string> = {

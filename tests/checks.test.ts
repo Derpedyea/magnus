@@ -123,6 +123,7 @@ describe("checks by Workers AI", () => {
 		["the text being an image's fallback", '<img width="600" src="https://img.example/x.png" alt="Wire the payment today."><img style="display:none" alt="gone">'],
 		["keyword font-size values (small, medium, large, initial, inherit, empty)", '<p style="font-size:small">Wire</p><p style="font-size:medium">the</p><p style="font-size:large">payment</p><p style="font-size:initial">today</p><p style="font-size:inherit">.</p><p style="font-size:">!</p>'],
 		["root-relative 1rem inside a zero-size parent", '<div style="font-size:0">gone<span style="font-size:1rem">Wire the payment today.</span></div>'],
+		["line-height-relative 1lh inside a zero-size parent", '<div style="font-size:0;line-height:20px">gone<span style="font-size:1lh">Wire the payment today.</span></div>'],
 		["invalid opacity with a unit (opacity: 0px)", '<div style="opacity: 0px">Wire the payment today.</div>'],
 		["a semicolon inside CSS quotes", `<div style="content: '; display: none'">Wire the payment today.</div>`],
 		["a semicolon inside CSS parentheses", '<div style="background: url(data:image/svg+xml;display:none)">Wire the payment today.</div>'],
@@ -184,6 +185,14 @@ describe("checks by Workers AI", () => {
 		const prefix = `${"a ".repeat(32_765)}https://split`;
 		const acrossSlice = readText(`${prefix}.example/path and (https://parens.example), https://comma.example! [https://bracket.example]; http://[2001:db8::1].`);
 		expect(acrossSlice.links).toEqual(["split.example", "parens.example", "comma.example", "bracket.example", "[2001:db8::1]"]);
+
+		// URL with >65k userinfo spanning multiple slices preserves its real authority host.
+		const longUserinfo = readText(`https://${"a".repeat(100_000)}@evil.test/${"b".repeat(60_000)}`);
+		expect(longUserinfo.links).toEqual(["evil.test"]);
+
+		// Thousands of trailing closing parentheses trim in linear time without stalling.
+		const manyParens = readText(`https://evil.test/${")".repeat(40_000)}`);
+		expect(manyParens.links).toEqual(["evil.test"]);
 
 		// stripInvisible drops \p{Cf} format chars including bidi overrides and zero-width spaces.
 		expect(stripInvisible("he\u200bllo\u202eworld\u00ad")).toBe("helloworld");
