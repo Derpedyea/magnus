@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchConditions, type RuleFacts } from "./rules";
+import { aiRuleCandidates, matchConditions, type RuleFacts } from "./rules";
 import type { RuleCondition, RuleInput } from "./types";
 
 const facts: RuleFacts = {
@@ -45,5 +45,37 @@ describe("matchConditions", () => {
 		const conditions: RuleCondition[] = [{ field: "subject", op: "contains", value: "receipt" }, { field: "has-attachment" }];
 		expect(matchConditions({ match, conditions }, facts)).toBe(expected);
 		expect(matchConditions({ match, conditions: [] }, facts)).toBe(true);
+	});
+});
+
+describe("aiRuleCandidates", () => {
+	const r = (id: string, over: Partial<RuleInput> = {}) => ({
+		id,
+		enabled: true,
+		match: "all" as const,
+		conditions: [] as RuleCondition[],
+		ai: null as string | null,
+		stop: false,
+		...over,
+	});
+
+	it("short-circuits shadowed AI rules when an earlier static stop-rule matches", () => {
+		const rules = [
+			r("ai-before", { ai: "Before stop" }),
+			r("static-stop", { conditions: [{ field: "subject", op: "contains", value: "receipt" }], stop: true }),
+			r("ai-after", { ai: "Shadowed" }),
+		];
+		expect(aiRuleCandidates(rules, facts).map((x) => x.id)).toEqual(["ai-before"]);
+	});
+
+	it("does not short-circuit on disabled, non-matching, non-stopping static rules, or AI stop rules", () => {
+		const rules = [
+			r("disabled-stop", { enabled: false, conditions: [{ field: "subject", op: "contains", value: "receipt" }], stop: true }),
+			r("non-matching-stop", { conditions: [{ field: "subject", op: "contains", value: "invoice" }], stop: true }),
+			r("static-no-stop", { conditions: [{ field: "subject", op: "contains", value: "receipt" }], stop: false }),
+			r("ai-stop", { ai: "Maybe matches", stop: true }),
+			r("ai-later", { ai: "Still evaluated" }),
+		];
+		expect(aiRuleCandidates(rules, facts).map((x) => x.id)).toEqual(["ai-stop", "ai-later"]);
 	});
 });

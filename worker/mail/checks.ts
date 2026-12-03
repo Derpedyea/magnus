@@ -85,7 +85,15 @@ export interface Page {
 
 const QuickReply = z.object({
 	answers: z.object({
-		category: z.object({ probabilities: z.record(z.enum(MAIL_CATEGORIES), z.number().min(0).max(1)) }),
+		category: z.object({
+			probabilities: z
+				.record(z.enum(MAIL_CATEGORIES), z.number().min(0).max(1))
+				.refine((p) => {
+					if (!MAIL_CATEGORIES.every((c) => typeof p[c] === "number")) return false;
+					const sum = MAIL_CATEGORIES.reduce((total, c) => total + p[c], 0);
+					return sum >= 0.9 && sum <= 1.1;
+				}, "Probabilities must sum to ~1"),
+		}),
 	}),
 });
 
@@ -110,7 +118,7 @@ export async function checkMail(models: Models, facts: MailFacts): Promise<MailC
 	);
 	if (!quickReply.success) throw new CheckError(`${QUICK_MODEL} answered off-schema`);
 	const quick = quickReply.data.answers.category.probabilities;
-	const spam = quick.outreach + quick.spam + quick.phishing;
+	const spam = Math.min(1, Math.max(0, quick.outreach + quick.spam + quick.phishing));
 	const top = likeliest(quick);
 	// Sure it's unsolicited, Clef must also be sure whether it's outreach or not: a mailbox can let outreach through.
 	const settled = Math.max(quick.outreach, quick.spam + quick.phishing) >= SURE_OUTREACH;
@@ -179,7 +187,7 @@ interface Inherited {
  * stylesheet class, or behind a character reference this doesn't decode isn't read. That only gets a stranger's mail
  * past the checks into the inbox, where all of it went before there were checks.
  */
-export async function readHtml(html: string, attached: ReadonlySet<string>): Promise<Page> {
+export async function readHtml(html: string | ReadableStream, attached: ReadonlySet<string>): Promise<Page> {
 	// Depth inside subtrees nothing in can show: display: none, `hidden`, opacity 0, elements the sanitizer removes.
 	// onEndTag fires on implicit closes too, so an unclosed one ends where the browser ends it.
 	let closed = 0;
@@ -210,8 +218,8 @@ export async function readHtml(html: string, attached: ReadonlySet<string>): Pro
 				if (summary) parent.summarized = true;
 				const own: Inherited = {
 					invisible: visibility === undefined ? parent.invisible : visibility === "hidden" || visibility === "collapse",
-					// A relative size of nothing is still nothing.
-					tiny: size === undefined ? parent.tiny : isZero(size) || (parent.tiny && /(?:em|ex|ch|%)$/.test(size)),
+					// A parent-relative size of nothing is still nothing; root-relative units (rem, rex, rch) and keywords like medium aren't.
+					tiny: size === undefined ? parent.tiny : isZero(size) || (parent.tiny && isParentRelativeSize(size)),
 					folded: summary && parent.outer !== undefined ? parent.outer : parent.folded || (tag === "details" && !el.hasAttribute("open")),
 					...(tag === "details" && !el.hasAttribute("open") ? { outer: parent.folded } : {}),
 				};
@@ -219,7 +227,7 @@ export async function readHtml(html: string, attached: ReadonlySet<string>): Pro
 				const closes =
 					UNSHOWN.has(tag) ||
 					display === "none" ||
-					isZero(d.get("opacity")) ||
+					isZero(d.get("opacity"), true) ||
 					(el.hasAttribute("hidden") && (display === undefined || display === "none")) ||
 					(tag === "dialog" && !el.hasAttribute("open"));
 				const visible = closed === 0 && !closes && !own.invisible && !own.tiny && !own.folded;
@@ -238,13 +246,19 @@ export async function readHtml(html: string, attached: ReadonlySet<string>): Pro
 					if (tag === "img") {
 						// Alt text shows when the image doesn't: no source, a remote one (blocked by default), or a cid: with no
 						// attachment, whose source the app removes. One attached, or inline (data:), shows itself.
-						const src = el.getAttribute("src") ?? "";
+						const src = decodeEntities(el.getAttribute("src") ?? "").trim();
 						const cid = /^cid:/i.test(src) ? src.slice(4).replace(/^<|>$/g, "") : null;
 						if (!(/^data:/i.test(src) || (cid !== null && attached.has(cid)))) text.add(el.getAttribute("alt") ?? "");
 						rendered();
 					}
-					// A form control shows its value.
-					if (tag === "input" && el.getAttribute("type")?.toLowerCase() !== "hidden" && text.add(el.getAttribute("value") ?? el.getAttribute("placeholder") ?? "")) rendered();
+					// A form control shows its value (or placeholder when empty).
+					if (
+						tag === "input" &&
+						decodeEntities(el.getAttribute("type") ?? "").trim().toLowerCase() !== "hidden" &&
+						text.add(el.getAttribute("value") || el.getAttribute("placeholder") || "")
+					) {
+						rendered();
+					}
 				}
 				try {
 					el.onEndTag(() => {
@@ -271,6 +285,11 @@ export async function readHtml(html: string, attached: ReadonlySet<string>): Pro
 	return { text: text.value(), links: [...links] };
 }
 
+/** Drops invisible Unicode format characters (zero-width spaces, bidi controls, tag characters). */
+export function stripInvisible(text: string): string {
+	return text.replaceAll(/\p{Cf}/gu, "");
+}
+
 /** Visible text, budgeted by what shows: whitespace collapsed, invisible formatting characters dropped. */
 class Collector {
 	// Kept whole until the budget is past; past it, only the ends are. Memory stays bounded either way.
@@ -287,7 +306,7 @@ class Collector {
 
 	/** Whether any of it shows: whitespace and formatting characters alone don't. Plain text has no references to decode. */
 	add(raw: string, html = true): boolean {
-		const t = (html ? decodeEntities(raw) : raw).replaceAll(/\p{Cf}/gu, "").replaceAll(/\s+/g, " ");
+		const t = stripInvisible(html ? decodeEntities(raw) : raw).replaceAll(/\s+/g, " ");
 		const core = t.trim();
 		if (t.startsWith(" ")) this.gap = true;
 		if (!core) return false;
@@ -309,14 +328,74 @@ class Collector {
 /** A plain-text body as it shows (no character references here), and the hosts of the links in it. */
 export function readText(text: string): Page {
 	const links = new Set<string>();
-	for (const m of text.slice(0, MAX_LINK_SCAN).matchAll(/https?:\/\/[^\s<>"']+/gi)) {
-		const host = linkHost(m[0]);
-		if (host) links.add(host);
-		if (links.size >= MAX_LINKS) break;
-	}
 	const shown = new Collector();
-	for (let at = 0; at < text.length; at += TEXT_SLICE) shown.add(text.slice(at, at + TEXT_SLICE), false);
+	const scanChunks: string[] = [];
+	let scanned = 0;
+	for (let at = 0; at < text.length; ) {
+		let end = Math.min(at + TEXT_SLICE, text.length);
+		// Don't split a UTF-16 surrogate pair (e.g. astral \p{Cf} tag characters) across slice boundaries.
+		if (end < text.length) {
+			const code = text.charCodeAt(end - 1);
+			if (code >= 0xd800 && code <= 0xdbff) end++;
+		}
+		const clean = stripInvisible(text.slice(at, end));
+		at = end;
+		shown.add(clean, false);
+		if (scanned < MAX_LINK_SCAN) {
+			const part = clean.slice(0, MAX_LINK_SCAN - scanned);
+			if (part) {
+				scanChunks.push(part);
+				scanned += part.length;
+			}
+		}
+	}
+	if (scanChunks.length > 0) {
+		for (const m of scanChunks.join("").matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+			const host = linkHost(trimUrlPunctuation(m[0]));
+			if (host) links.add(host);
+			if (links.size >= MAX_LINKS) break;
+		}
+	}
 	return { text: shown.value(), links: [...links] };
+}
+
+/** Strips trailing sentence punctuation from a plain-text URL in O(n) while keeping balanced brackets (e.g. IPv6 hosts). */
+function trimUrlPunctuation(raw: string): string {
+	let openParen = 0;
+	let closeParen = 0;
+	let openBracket = 0;
+	let closeBracket = 0;
+	let openBrace = 0;
+	let closeBrace = 0;
+	for (let i = 0; i < raw.length; i++) {
+		switch (raw[i]) {
+			case "(": openParen++; break;
+			case ")": closeParen++; break;
+			case "[": openBracket++; break;
+			case "]": closeBracket++; break;
+			case "{": openBrace++; break;
+			case "}": closeBrace++; break;
+		}
+	}
+	let end = raw.length;
+	while (end > 0) {
+		const last = raw[end - 1]!;
+		if (/[.,;:!?'"”’»。]/.test(last)) {
+			end--;
+		} else if (last === ")" && closeParen > openParen) {
+			closeParen--;
+			end--;
+		} else if (last === "]" && closeBracket > openBracket) {
+			closeBracket--;
+			end--;
+		} else if (last === "}" && closeBrace > openBrace) {
+			closeBrace--;
+			end--;
+		} else {
+			break;
+		}
+	}
+	return end === raw.length ? raw : raw.slice(0, end);
 }
 
 /** Where a browser takes a link: http(s) only, with userinfo (`trusted.example@phish.example`) and IDNs resolved. */
@@ -332,32 +411,82 @@ function linkHost(href: string): string | null {
 }
 
 /**
- * Declarations as a browser reads them: comments dropped, custom properties (`--x: …`) aren't styles, and a later
- * declaration wins unless an earlier one is `!important` and it isn't. Walked one at a time, so an attribute of a
- * million semicolons costs no million-entry array.
+ * Declarations as a browser reads them: HTML entities decoded, comments dropped outside strings, semicolons inside
+ * quotes or parentheses/brackets ignored, custom properties (`--x: …`) skipped, and a later declaration wins unless an
+ * earlier one is `!important` and it isn't. Walked one at a time, so a huge attribute costs no million-entry array.
  */
 function declarations(style: string | null): Map<string, string> {
 	const out = new Map<string, string>();
+	if (!style) return out;
+	const css = style.includes("&") ? decodeEntities(style) : style;
 	const important = new Set<string>();
-	const css = (style ?? "").replaceAll(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
-	for (let start = 0; start < css.length; ) {
-		const end = css.indexOf(";", start);
-		const decl = css.slice(start, end < 0 ? css.length : end);
-		start = end < 0 ? css.length : end + 1;
+	let quote: string | null = null;
+	let depth = 0;
+	let start = 0;
+	let parts: string[] | null = null;
+	const flush = (end: number) => {
+		const decl = parts ? `${parts.join("")}${css.slice(start, end)}` : css.slice(start, end);
+		parts = null;
 		const at = decl.indexOf(":");
+		if (at < 0) return;
 		const name = decl.slice(0, at).trim().toLowerCase();
-		if (at < 0 || name.startsWith("--")) continue;
+		if (!name || name.startsWith("--")) return;
 		const raw = decl.slice(at + 1);
 		const isImportant = /!\s*important\s*$/i.test(raw);
-		if (important.has(name) && !isImportant) continue;
+		if (important.has(name) && !isImportant) return;
 		out.set(name, raw.replace(/!\s*important\s*$/i, "").trim().toLowerCase());
 		if (isImportant) important.add(name);
+	};
+	for (let i = 0; i < css.length; i++) {
+		const ch = css[i]!;
+		if (quote !== null) {
+			if (ch === "\\") {
+				i++;
+			} else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === "/" && css[i + 1] === "*") {
+			(parts ??= []).push(css.slice(start, i), " ");
+			const close = css.indexOf("*/", i + 2);
+			if (close < 0) {
+				start = css.length;
+				break;
+			}
+			i = close + 1;
+			start = i + 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === "(" || ch === "[" || ch === "{") {
+			depth++;
+		} else if (ch === ")" || ch === "]" || ch === "}") {
+			if (depth > 0) depth--;
+		} else if (ch === ";" && depth === 0) {
+			flush(i);
+			start = i + 1;
+		}
 	}
+	if (start < css.length || parts) flush(css.length);
 	return out;
 }
 
-function isZero(value: string | undefined): boolean {
-	return value !== undefined && /^0*(?:\.0*)?(?:[a-z%]+)?$/.test(value);
+const ZERO_UNIT = /^(?:%|px|pt|pc|in|cm|mm|q|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v[whib]|[sld]?vmin|[sld]?vmax|cq[whib]|cqmin|cqmax)$/;
+const ZERO_NUM = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?([a-z%]*)$/;
+
+function isZero(value: string | undefined, unitless = false): boolean {
+	if (value === undefined) return false;
+	const match = ZERO_NUM.exec(value);
+	if (!match) return false;
+	const unit = match[1] ?? "";
+	return unit === "" || (unitless ? unit === "%" : ZERO_UNIT.test(unit));
+}
+
+function isParentRelativeSize(size: string): boolean {
+	// Only units that resolve directly against the parent's font-size stay zero; `lh` resolves against line-height.
+	return /^(?:inherit|smaller|larger)$/.test(size) || /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:em|ex|ch|ic|cap|%)$/.test(size);
 }
 
 const NAMED: Record<string, string> = {
@@ -374,7 +503,7 @@ const NAMED: Record<string, string> = {
 function decodeEntities(text: string): string {
 	return text.replaceAll(/&(?:#(\d+)|#x([\da-f]+)|([a-z]+));?/gi, (whole, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
 		const code = dec ? Number(dec) : hex ? Number.parseInt(hex, 16) : null;
-		if (code !== null) return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+		if (code !== null) return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : whole;
 		return (name && NAMED[name.toLowerCase()]) ?? whole;
 	});
 }
@@ -385,7 +514,10 @@ function likeliest(probabilities: Record<MailCategory, number>): MailCategory {
 
 /** Everything a sender wrote is cut to size: a long subject or a thousand Reply-To addresses costs as much as a body. */
 export function describe(facts: MailFacts) {
-	const cut = (text: string, max = MAX_FIELD) => (text.length > max ? `${text.slice(0, max)}…` : text);
+	const cut = (text: string, max = MAX_FIELD) => {
+		const s = stripInvisible(text);
+		return s.length > max ? `${s.slice(0, max)}…` : s;
+	};
 	const address = (a: Address) => ({ address: cut(a.address), ...(a.name ? { name: cut(a.name) } : {}) });
 	const body = facts.page.text;
 	return {

@@ -4,6 +4,7 @@ import {
 	type AgentReply,
 	type AddressFilter,
 	type AgentThread,
+	type AgentToolCall,
 	canMatch,
 	cursorOf,
 	type Label,
@@ -13,6 +14,8 @@ import {
 	type ListCursor,
 	type MailboxMembership,
 	type MailboxThread,
+	MAX_AI_RULES,
+	MAX_RULES,
 	mergeLabels,
 	mergePage,
 	normalizeAddress,
@@ -31,7 +34,7 @@ import {
 import { AgentRequestSchema, LabelNameSchema, MAX_AGENT_ARGUMENTS, MAX_AGENT_TEXT, MarkReadSchema, ModifyThreadsSchema, RuleInputSchema } from "#shared/schemas";
 import { z } from "zod";
 import { mailboxAccess, type Reader } from "./directory";
-import { type Models, parsedJson, readHtml } from "./mail/checks";
+import { type Models, parsedJson, readHtml, readText, stripInvisible } from "./mail/checks";
 import type { Mailbox } from "./mailbox/mailbox";
 
 // The assistant in the app's side panel: a model given tools that act as the signed-in person, with the
@@ -79,7 +82,7 @@ export interface Agent {
 	mailboxes: MailboxMembership[];
 	/** A label of their own in each of their mailboxes, as POST /api/labels makes one. */
 	createLabel(input: { name: string; parent: string | null }): Promise<LabelDef | { error: string }>;
-	/** Their labels across those mailboxes, once a tool has needed them (allLabels()). */
+	/** Their labels across those mailboxes, scoped to the current tool call (allLabels()). */
 	labels?: Label[];
 }
 
@@ -183,28 +186,30 @@ const TOOLS: Record<string, AgentTool> = {
 	}),
 
 	read_thread: tool({
-		description: `Reads a conversation: its newest ${READ_MESSAGES} messages, each one's text cut to ${READ_TEXT} characters.`,
+		description: `Reads a conversation: its newest ${READ_MESSAGES} messages, each one's visible text cut to ${READ_TEXT} characters.`,
 		args: ThreadRef,
 		run: async (agent, { mailboxId, threadId }) => {
 			const stub = await mailbox(agent, mailboxId);
 			const detail = await stub.getThread(threadId);
 			if (!detail) throw new ToolError("There's no such conversation");
-			// One at a time: each HTML body is read from R2, and a thread's can be large together.
+			// One at a time: each HTML body is streamed from R2, and a thread's can be large together.
 			const messages = [];
-			for (const m of detail.messages.slice(-READ_MESSAGES)) messages.push({
-				from: address(m.from),
-				to: m.to.slice(0, 10).map(address),
-				cc: m.cc.slice(0, 10).map(address),
-				date: new Date(m.date).toISOString(),
-				direction: m.direction,
-				labels: m.labels,
-				filedByRules: m.rules.map((r) => r.name),
-				text: cut(await visibleText(agent, stub, m), READ_TEXT),
-			});
+			for (const m of detail.messages.slice(-READ_MESSAGES)) {
+				messages.push({
+					from: address(m.from),
+					to: m.to.slice(0, 10).map(address),
+					cc: m.cc.slice(0, 10).map(address),
+					date: new Date(m.date).toISOString(),
+					direction: m.direction,
+					labels: m.labels,
+					filedByRules: m.rules.map((r) => clean(r.name, 100)),
+					text: cut(await visibleText(agent, stub, m), READ_TEXT),
+				});
+			}
 			const thread = { ...detail.thread, mailboxId };
 			return {
 				content: { untrustedMail: { ...threadFacts(thread), messages, earlierMessages: detail.messages.length - messages.length } },
-				summary: `Read “${cut(detail.thread.subject, 80) || "(no subject)"}”`,
+				summary: `Read “${clean(detail.thread.subject, 80) || "(no subject)"}”`,
 				threads: [shown(thread)],
 			};
 		},
@@ -238,16 +243,20 @@ const TOOLS: Record<string, AgentTool> = {
 			const risky = [...add, ...remove].some((l) => RISKY_LABELS.has(l));
 			// Archiving too: mail the model has seen, a subject included, could have asked for it.
 			if (!risky && !remove.includes("inbox")) return null;
-			return { summary: `${capitalize(await changes(agent, add, remove))}: ${count(threads.length, "conversation")}.`, threads: await peek(agent, threads) };
+			// Validate mailbox access, own label keys, and thread existence before prompting the user.
+			const groups = await grouped(agent, threads);
+			await defineFor(agent, add);
+			const existing = await existingThreads(groups);
+			if (existing.length === 0) throw new ToolError("None of those conversations exist");
+			const trusts = !add.includes("spam") && add.includes("inbox") && (remove.includes("spam") || remove.includes("screener"));
+			const trustNote = trusts ? " This also trusts their verified senders." : "";
+			return {
+				summary: `${capitalize(await changes(agent, add, remove))}: ${count(existing.length, "conversation")}.${trustNote}`,
+				threads: existing.slice(0, SHOWN).map(shown),
+			};
 		},
 		run: async (agent, { threads, add, remove }) => {
-			const labels = await allLabels(agent);
-			const define = add.flatMap((key) => {
-				if (!isOwnLabel(key)) return [];
-				const chain = labelChain(labels, key);
-				if (chain.length === 0) throw new ToolError(`There's no label with the key “${key}”. list_labels gives their keys, and create_label makes one.`);
-				return chain.map(({ key, name, parent, color }) => ({ key, name, parent, color }));
-			});
+			const define = await defineFor(agent, add);
 			const { content, found } = await changeThreads(agent, threads, (stub, threadIds) => stub.modifyThreads({ threadIds, add, remove, define }));
 			return { content, summary: `${capitalize(await changes(agent, add, remove, true))} · ${count(found.length, "conversation")}`, threads: await peek(agent, found) };
 		},
@@ -258,7 +267,10 @@ const TOOLS: Record<string, AgentTool> = {
 		args: z.object({ threads: Threads, read: MarkReadSchema.shape.read }),
 		ask: async (agent, { threads, read }) => {
 			// Read mail sends no notification, so mail the model has seen could use it to go unnoticed.
-			return { summary: `Mark ${read ? "read" : "unread"}: ${count(threads.length, "conversation")}.`, threads: await peek(agent, threads) };
+			const groups = await grouped(agent, threads);
+			const existing = await existingThreads(groups);
+			if (existing.length === 0) throw new ToolError("None of those conversations exist");
+			return { summary: `Mark ${read ? "read" : "unread"}: ${count(existing.length, "conversation")}.`, threads: existing.slice(0, SHOWN).map(shown) };
 		},
 		run: async (agent, { threads, read }) => {
 			const { content, found } = await changeThreads(agent, threads, (stub, threadIds) => stub.markRead({ threadIds, read }));
@@ -293,9 +305,16 @@ const TOOLS: Record<string, AgentTool> = {
 		description:
 			"Adds a rule to a mailbox, last, to file its new mail. Labels it names must exist (their keys). Always waits for their approval. Try it with preview_rule first.",
 		args: z.object({ mailboxId: MailboxId, rule: RuleInputSchema }),
-		ask: async (agent, { mailboxId, rule }) => ({ summary: `Create the rule ${await ruleSentence(agent, rule)}${where(agent, mailboxId)}.` }),
+		ask: async (agent, { mailboxId, rule }) => {
+			const stub = await mailbox(agent, mailboxId);
+			await validateRule(agent, stub, rule);
+			return { summary: `Create the rule ${await ruleSentence(agent, rule)}${where(agent, mailboxId)}.` };
+		},
 		run: async (agent, { mailboxId, rule }) => {
-			const created = await (await mailbox(agent, mailboxId)).createRule(rule, "agent");
+			const stub = await mailbox(agent, mailboxId);
+			const defs = await validateRule(agent, stub, rule);
+			if (defs.length > 0) await stub.addLabelDefs(defs);
+			const created = await stub.createRule(rule, "agent");
 			if ("error" in created) throw new ToolError(created.error);
 			return { content: { rule: ruleFacts(created) }, summary: `Created the rule “${created.name}”` };
 		},
@@ -304,9 +323,18 @@ const TOOLS: Record<string, AgentTool> = {
 	update_rule: tool({
 		description: "Rewrites a mailbox's rule, all of it, keeping its place. Always waits for their approval.",
 		args: z.object({ mailboxId: MailboxId, ruleId: z.string().max(100), rule: RuleInputSchema }),
-		ask: async (agent, { mailboxId, rule }) => ({ summary: `Change a rule to ${await ruleSentence(agent, rule)}${where(agent, mailboxId)}.` }),
+		ask: async (agent, { mailboxId, ruleId, rule }) => {
+			const stub = await mailbox(agent, mailboxId);
+			const existing = await savedRule(agent, mailboxId, ruleId, stub);
+			await validateRule(agent, stub, rule, existing);
+			return { summary: `Change the rule “${existing.name}” to ${await ruleSentence(agent, rule)}${where(agent, mailboxId)}.` };
+		},
 		run: async (agent, { mailboxId, ruleId, rule }) => {
-			const updated = await (await mailbox(agent, mailboxId)).updateRule(ruleId, rule);
+			const stub = await mailbox(agent, mailboxId);
+			const existing = await savedRule(agent, mailboxId, ruleId, stub);
+			const defs = await validateRule(agent, stub, rule, existing);
+			if (defs.length > 0) await stub.addLabelDefs(defs);
+			const updated = await stub.updateRule(ruleId, rule);
 			if (!updated) throw new ToolError("There's no such rule");
 			if ("error" in updated) throw new ToolError(updated.error);
 			return { content: { rule: ruleFacts(updated) }, summary: `Changed the rule “${updated.name}”` };
@@ -321,8 +349,9 @@ const TOOLS: Record<string, AgentTool> = {
 			return { summary: `Delete the rule ${await ruleSentence(agent, rule)}${where(agent, mailboxId)}. Mail it filed stays where it is.` };
 		},
 		run: async (agent, { mailboxId, ruleId }) => {
-			const rule = await savedRule(agent, mailboxId, ruleId);
-			if (!(await (await mailbox(agent, mailboxId)).deleteRule(ruleId))) throw new ToolError("There's no such rule");
+			const stub = await mailbox(agent, mailboxId);
+			const rule = await savedRule(agent, mailboxId, ruleId, stub);
+			if (!(await stub.deleteRule(ruleId))) throw new ToolError("There's no such rule");
 			return { content: { deleted: rule.name }, summary: `Deleted the rule “${rule.name}”` };
 		},
 	}),
@@ -331,9 +360,10 @@ const TOOLS: Record<string, AgentTool> = {
 		description: "Files the mail already in a mailbox that one of its saved rules matches, as if it had just come. Not for a rule with an AI condition. Waits for their approval.",
 		args: z.object({ mailboxId: MailboxId, ruleId: z.string().max(100) }),
 		ask: async (agent, { mailboxId, ruleId }) => {
-			const rule = await savedRule(agent, mailboxId, ruleId);
+			const stub = await mailbox(agent, mailboxId);
+			const rule = await savedRule(agent, mailboxId, ruleId, stub);
 			if (rule.ai !== null) throw new ToolError("A rule with an AI condition files new mail only");
-			const preview = await (await mailbox(agent, mailboxId)).previewRule(rule, SHOWN);
+			const preview = await stub.previewRule(rule, SHOWN);
 			return {
 				summary: `Apply the rule ${await ruleSentence(agent, rule)} to ${count(preview.matched, "message")} already here${where(agent, mailboxId)}.`,
 				threads: preview.threads.map((t) => shown({ ...t, mailboxId })),
@@ -356,6 +386,7 @@ const Reply = z.object({
 	choices: z
 		.array(
 			z.object({
+				finish_reason: z.string().nullish(),
 				message: z.object({
 					content: z.string().nullish(),
 					reasoning_content: z.string().nullish(),
@@ -396,6 +427,19 @@ function readCall(raw: unknown): ModelCall {
 	return { id: crypto.randomUUID(), name: typeof name === "string" ? cut(name, 64) : "", arguments: "{}", unreadable: true };
 }
 
+/** Reads model-emitted tool calls and ensures every call id is unique within this conversation. */
+function uniqueCalls(rawCalls: unknown[], usedIds: Set<string>): ModelCall[] {
+	return rawCalls.slice(0, MAX_CALLS).map((raw) => {
+		const call = readCall(raw);
+		let id = call.id;
+		while (usedIds.has(id)) id = crypto.randomUUID();
+		usedIds.add(id);
+		return id === call.id ? call : { ...call, id };
+	});
+}
+
+const TRUNCATED_NOTE = " (Cut short — say “go on” to continue.)";
+
 /**
  * Answers the person's last message: asks the model, runs the tools it calls, and asks again, until it answers, or
  * calls one that needs their approval, which waits (PendingAction). Throws AgentError when the model can't be had
@@ -405,11 +449,12 @@ export async function converse(agent: Agent, request: z.output<typeof AgentReque
 	const history = forModel(request.messages);
 	const messages: Record<string, unknown>[] = [{ role: "system", content: await instructions(agent, request.context) }, ...history.messages];
 	let room = history.room;
+	const usedIds = history.usedIds;
 	const added: AgentMessage[] = [];
 	for (let step = 0; step < MAX_STEPS; step++) {
-		let reply: Awaited<ReturnType<typeof ask>>;
+		let choice: Awaited<ReturnType<typeof ask>>;
 		try {
-			reply = await ask(agent.models, messages);
+			choice = await ask(agent.models, messages);
 		} catch (error) {
 			// Its tools may have changed their mail already: what they did stays in the conversation, for the person to see
 			// and the model to know of when it's asked to go on.
@@ -417,8 +462,19 @@ export async function converse(agent: Agent, request: z.output<typeof AgentReque
 			added.push({ role: "assistant", content: "I couldn't finish: the assistant stopped answering partway, after what's above. Say “go on” to carry on from here." });
 			return { messages: added, pending: null };
 		}
-		const calls = (reply.tool_calls ?? []).slice(0, MAX_CALLS).map(readCall);
-		const content = cut(reply.content?.trim() ?? "", MAX_AGENT_TEXT);
+		const reply = choice.message;
+		const calls = uniqueCalls(reply.tool_calls ?? [], usedIds);
+		const rawContent = reply.content?.trim() ?? "";
+		if (calls.length === 0 && !rawContent) {
+			console.error(JSON.stringify({ msg: "agent model empty reply", model: AGENT_MODEL, finishReason: choice.finish_reason ?? null }));
+			if (added.length === 0) throw new AgentError("The assistant gave no answer. Try again.");
+			added.push({ role: "assistant", content: "I couldn't finish: the assistant gave an empty answer after what's above. Say “go on” to carry on from here." });
+			return { messages: added, pending: null };
+		}
+		const content =
+			calls.length === 0 && choice.finish_reason === "length"
+				? `${cut(rawContent, MAX_AGENT_TEXT - TRUNCATED_NOTE.length)}${TRUNCATED_NOTE}`
+				: cut(rawContent, MAX_AGENT_TEXT);
 		added.push(calls.length > 0 ? { role: "assistant", content, toolCalls: calls.map(({ id, name, arguments: a }) => ({ id, name, arguments: a })) } : { role: "assistant", content });
 		// The model's reasoning goes back to it while it's still working on this question, as DeepSeek asks.
 		messages.push({ role: "assistant", content, ...(reply.reasoning_content ? { reasoning_content: reply.reasoning_content } : {}), ...(calls.length > 0 ? { tool_calls: toolCalls(calls) } : {}) });
@@ -448,6 +504,7 @@ export async function converse(agent: Agent, request: z.output<typeof AgentReque
 
 /** Runs a call the person approved, checked again as if the model had just made it: what it says it did. */
 export async function approveAction(agent: Agent, action: Pick<PendingAction, "id" | "name" | "args">): Promise<AgentMessage> {
+	agent.labels = undefined;
 	const t = named(action.name);
 	if (!t) return toolMessage(action.id, action.name, { error: "There's no such tool" }, "Couldn't do that");
 	const prepared = await t.prepare(agent, action.args).catch(failed);
@@ -460,6 +517,8 @@ export async function approveAction(agent: Agent, action: Pick<PendingAction, "i
 
 /** A call's result, or what it'd ask the person first. */
 async function prepared(agent: Agent, call: ModelCall): Promise<Extract<AgentMessage, { role: "tool" }> | { args: Record<string, unknown>; ask: Ask }> {
+	// Re-verify cross-mailbox session/restoring state on every tool call.
+	agent.labels = undefined;
 	if (call.unreadable) return toolMessage(call.id, call.name, { error: `That call couldn't be read: it needs an id, a tool's name, and arguments of JSON up to ${MAX_AGENT_ARGUMENTS} characters` }, "Couldn't do that");
 	const t = named(call.name);
 	if (!t) return toolMessage(call.id, call.name, { error: `There's no tool called ${JSON.stringify(cut(call.name, 64))}` }, "Couldn't do that");
@@ -488,43 +547,103 @@ async function ask(models: Models, messages: Record<string, unknown>[]) {
 	let raw: Record<string, unknown>;
 	try {
 		raw = await models.run(AGENT_MODEL, { messages, tools: SPECS, tool_choice: "auto", reasoning_effort: "low", max_completion_tokens: 4000 });
-	} catch {
+	} catch (error) {
+		const status = typeof error === "object" && error !== null && "status" in error && typeof error.status === "number" ? error.status : undefined;
+		console.error(JSON.stringify({ msg: "agent model failed", model: AGENT_MODEL, error: error instanceof Error ? error.name : "unknown", ...(status !== undefined ? { status } : {}) }));
 		throw new AgentError("The assistant couldn't be reached. Try again in a minute.");
 	}
 	const reply = Reply.safeParse(raw);
-	if (!reply.success) throw new AgentError("The assistant answered in a way Magnus couldn't read. Try again.");
-	return reply.data.choices[0]!.message;
+	if (!reply.success) {
+		console.error(JSON.stringify({ msg: "agent model off-schema", model: AGENT_MODEL, issues: reply.error.issues.slice(0, 5).map((i) => ({ path: i.path.join("."), code: i.code })) }));
+		throw new AgentError("The assistant answered in a way Magnus couldn't read. Try again.");
+	}
+	return reply.data.choices[0]!;
 }
 
+type HistoryTurn =
+	| { kind: "user"; content: string }
+	| { kind: "assistant"; content: string }
+	| { kind: "calls"; content: string; calls: AgentToolCall[]; results: { id: string; content: string; synthetic: boolean }[] };
+
 /**
- * The conversation as the model reads it. Tool results from long ago are left out once they'd go past MAX_HISTORY, and
- * a call that has no result (the person moved on from a question) says it wasn't made, as the model needs every call
- * answered. A result whose call isn't there any more goes too. `room`: what's left of MAX_HISTORY for this answer's own.
+ * The conversation as the model reads it. Strictly pairs each assistant message's deduplicated tool calls with
+ * deduplicated tool results from the contiguous block immediately following it, emitted in exact call order. Stray,
+ * out-of-turn, or duplicate tool results are dropped, and unanswered calls get a synthetic "Not done." result.
+ * Tool results past MAX_HISTORY (counted newest-first) are replaced with a placeholder.
  */
-function forModel(history: z.output<typeof AgentRequestSchema>["messages"]): { messages: Record<string, unknown>[]; room: number } {
-	const answered = new Set(history.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])));
-	const called = new Set(history.flatMap((m) => (m.role === "assistant" ? (m.toolCalls ?? []).map((c) => c.id) : [])));
-	// Counted from the newest, so it's the oldest results that go.
-	let budget = MAX_HISTORY;
-	const fits = new Set<number>();
-	for (let i = history.length - 1; i >= 0; i--) {
+export function forModel(history: z.output<typeof AgentRequestSchema>["messages"]): { messages: Record<string, unknown>[]; room: number; usedIds: Set<string> } {
+	const turns: HistoryTurn[] = [];
+	const usedIds = new Set<string>();
+	for (let i = 0; i < history.length; i++) {
 		const m = history[i]!;
-		if (m.role !== "tool" || m.content.length > budget) continue;
-		budget -= m.content.length;
-		fits.add(i);
-	}
-	const messages = history.flatMap((m, i): Record<string, unknown>[] => {
-		if (m.role === "user") return [{ role: "user", content: m.content }];
-		if (m.role === "tool") {
-			if (!called.has(m.toolCallId)) return [];
-			return [{ role: "tool", tool_call_id: m.toolCallId, content: fits.has(i) ? m.content : JSON.stringify({ note: "Left out to save room. Call the tool again if it's needed." }) }];
+		if (m.role === "user") {
+			turns.push({ kind: "user", content: m.content });
+			continue;
 		}
-		const calls = m.toolCalls ?? [];
-		if (calls.length === 0) return [{ role: "assistant", content: m.content }];
-		const unanswered = calls.filter((c) => !answered.has(c.id)).map((c) => ({ role: "tool", tool_call_id: c.id, content: JSON.stringify({ error: "Not done." }) }));
-		return [{ role: "assistant", content: m.content, tool_calls: toolCalls(calls) }, ...unanswered];
-	});
-	return { messages, room: budget };
+		if (m.role === "tool") {
+			// Stray tool message not immediately following an assistant message with toolCalls: drop it.
+			continue;
+		}
+		const unique: AgentToolCall[] = [];
+		for (const c of m.toolCalls ?? []) {
+			if (usedIds.has(c.id)) continue;
+			usedIds.add(c.id);
+			unique.push(c);
+		}
+		// Collect the contiguous run of tool messages immediately following this assistant message.
+		const paired = new Map<string, string>();
+		const expected = new Set(unique.map((c) => c.id));
+		while (i + 1 < history.length && history[i + 1]!.role === "tool") {
+			i++;
+			const t = history[i]! as Extract<z.output<typeof AgentRequestSchema>["messages"][number], { role: "tool" }>;
+			if (expected.has(t.toolCallId) && !paired.has(t.toolCallId)) paired.set(t.toolCallId, t.content);
+		}
+		if (unique.length === 0) {
+			if (m.content) turns.push({ kind: "assistant", content: m.content });
+			continue;
+		}
+		const results = unique.map((c) =>
+			paired.has(c.id)
+				? { id: c.id, content: paired.get(c.id)!, synthetic: false }
+				: { id: c.id, content: JSON.stringify({ error: "Not done." }), synthetic: true },
+		);
+		turns.push({ kind: "calls", content: m.content, calls: unique, results });
+	}
+
+	// Counted from the newest across kept, non-synthetic tool results, so only the oldest results are left out.
+	let budget = MAX_HISTORY;
+	const fits = new Set<string>();
+	for (let t = turns.length - 1; t >= 0; t--) {
+		const turn = turns[t]!;
+		if (turn.kind !== "calls") continue;
+		for (let c = turn.results.length - 1; c >= 0; c--) {
+			const r = turn.results[c]!;
+			if (r.synthetic || r.content.length > budget) continue;
+			budget -= r.content.length;
+			fits.add(`${t}:${c}`);
+		}
+	}
+
+	const messages: Record<string, unknown>[] = [];
+	for (let t = 0; t < turns.length; t++) {
+		const turn = turns[t]!;
+		if (turn.kind === "user") {
+			messages.push({ role: "user", content: turn.content });
+		} else if (turn.kind === "assistant") {
+			messages.push({ role: "assistant", content: turn.content });
+		} else {
+			messages.push({ role: "assistant", content: turn.content, tool_calls: toolCalls(turn.calls) });
+			for (let c = 0; c < turn.results.length; c++) {
+				const r = turn.results[c]!;
+				messages.push({
+					role: "tool",
+					tool_call_id: r.id,
+					content: r.synthetic || fits.has(`${t}:${c}`) ? r.content : JSON.stringify({ note: "Left out to save room. Call the tool again if it's needed." }),
+				});
+			}
+		}
+	}
+	return { messages, room: budget, usedIds };
 }
 
 const toolCalls = (calls: { id: string; name: string; arguments: string }[]) => calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }));
@@ -549,23 +668,23 @@ async function openThread(agent: Agent, context: { mailboxId: string; threadId: 
 	const detail = await mailbox(agent, context.mailboxId)
 		.then((stub) => stub.getThread(context.threadId))
 		.catch(() => null);
-	return detail ? { mailboxId: context.mailboxId, threadId: context.threadId, subject: cut(detail.thread.subject, 200) } : null;
+	return detail ? { mailboxId: context.mailboxId, threadId: context.threadId, subject: clean(detail.thread.subject, 200) } : null;
 }
 
 /** Bytes of a message's HTML read for read_thread, at most. */
 const MAX_HTML_READ = 1024 * 1024;
 
-/** The text a recipient would see: the HTML part's visible text when there is one, never a hidden alternative text/plain part. */
+/** The text a recipient would see: streams the HTML part via readHtml() when present, never a hidden alternative text/plain part. */
 async function visibleText(agent: Agent, stub: Stub, m: ThreadMessage): Promise<string> {
-	if (!m.hasHtml) return m.text ?? "";
+	if (!m.hasHtml) return readText(m.text ?? "").text;
 	const blobs = await stub.getMessageBlobs(m.id);
 	if (!blobs?.htmlKey) return "";
-	// Its start is plenty for READ_TEXT characters, and bounds what one message holds in memory.
+	// Its start is plenty for READ_TEXT characters, and bounds what one message reads from R2.
 	const head = await agent.env.MAIL.head(blobs.htmlKey);
 	const obj = head ? await agent.env.MAIL.get(blobs.htmlKey, head.size > MAX_HTML_READ ? { range: { offset: 0, length: MAX_HTML_READ } } : {}) : null;
 	if (!obj) return "";
 	const attached = new Set((blobs.attachments ?? []).flatMap((a) => (a.contentId === null ? [] : [a.contentId])));
-	return (await readHtml(await obj.text(), attached)).text;
+	return (await readHtml(obj.body, attached)).text;
 }
 
 /** A mailbox of theirs, checked as the API checks it (worker/api.ts); a ToolError for anyone else's, or one being restored. */
@@ -574,6 +693,57 @@ async function mailbox(agent: Agent, mailboxId: string): Promise<Stub> {
 	if (access === null) throw new ToolError("None of their mailboxes has that id");
 	if (access === "restoring") throw new ToolError("That mailbox is being restored to an earlier time. Try again in a few minutes.");
 	return agent.env.MAILBOX.getByName(mailboxId);
+}
+
+/** Re-verifies live session membership and restoring status for every mailbox before cross-mailbox reads. */
+async function readableMailboxes(agent: Agent): Promise<{ id: string; stub: Stub }[]> {
+	const now = Date.now();
+	const checked = await Promise.all(agent.mailboxes.map(async (m) => ({ id: m.id, access: await mailboxAccess(agent.env.DIRECTORY, agent.reader, m.id, now) })));
+	if (checked.some((c) => c.access === "restoring")) {
+		throw new ToolError("A mailbox is being restored to an earlier time. Try again in a few minutes.");
+	}
+	const live = checked.filter((c) => c.access === "member");
+	if (agent.mailboxes.length > 0 && live.length === 0) {
+		throw new ToolError("Your session has ended or you no longer have access to these mailboxes.");
+	}
+	return live.map((c) => ({ id: c.id, stub: agent.env.MAILBOX.getByName(c.id) }));
+}
+
+/** Label definitions needed for own labels being added to threads, throwing a ToolError if any key doesn't exist. */
+async function defineFor(agent: Agent, add: string[]): Promise<LabelDef[]> {
+	const ownKeys = add.filter(isOwnLabel);
+	if (ownKeys.length === 0) return [];
+	const labels = await allLabels(agent);
+	return ownKeys.flatMap((key) => {
+		const chain = labelChain(labels, key);
+		if (chain.length === 0) throw new ToolError(`There's no label with the key “${key}”. list_labels gives their keys, and create_label makes one.`);
+		return chain.map(({ key, name, parent, color }) => ({ key, name, parent, color }));
+	});
+}
+
+/**
+ * Validates rule limits and referenced label keys for `create_rule` / `update_rule`, returning any label definitions
+ * from the person's other mailboxes that must be synced into this mailbox before saving.
+ */
+async function validateRule(agent: Agent, stub: Stub, rule: RuleInput, before?: Rule): Promise<LabelDef[]> {
+	const rules = await stub.rules();
+	if (!before && rules.length >= MAX_RULES) throw new ToolError(`A mailbox can have at most ${MAX_RULES} rules`);
+	const others = before ? rules.filter((r) => r.id !== before.id) : rules;
+	if (rule.ai !== null && others.filter((r) => r.ai !== null).length >= MAX_AI_RULES) {
+		throw new ToolError(`At most ${MAX_AI_RULES} rules can have an AI condition`);
+	}
+	const had = (label: string) => before?.actions.some((a) => a.do === "label" && a.label === label) === true;
+	const labelKeys = rule.actions.flatMap((a) => (a.do === "label" && !had(a.label) ? [a.label] : []));
+	if (labelKeys.length === 0) return [];
+	const ownKeys = new Set((await stub.labels()).map((l) => l.key));
+	const missing = labelKeys.filter((k) => !ownKeys.has(k));
+	if (missing.length === 0) return [];
+	const labels = await allLabels(agent);
+	return missing.flatMap((key) => {
+		const chain = labelChain(labels, key);
+		if (chain.length === 0) throw new ToolError(`There's no label with the key “${key}”. list_labels gives their keys, and create_label makes one.`);
+		return chain.map(({ key, name, parent, color }) => ({ key, name, parent, color }));
+	});
 }
 
 /**
@@ -596,18 +766,28 @@ async function grouped(agent: Agent, threads: { mailboxId: string; threadId: str
 	return Promise.all([...ids].map(async ([mailboxId, threadIds]): Promise<[string, Stub, string[]]> => [mailboxId, await mailbox(agent, mailboxId), [...new Set(threadIds)]]));
 }
 
+/** Existing threads across already-verified mailbox groups, newest first. */
+async function existingThreads(groups: [string, Stub, string[]][]): Promise<MailboxThread[]> {
+	const lists = await Promise.all(groups.map(async ([mailboxId, stub, threadIds]) => (await stub.getThreads(threadIds)).map((t) => ({ ...t, mailboxId }))));
+	return lists.flat().sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+}
+
 type Scoped = { mailboxId?: string; addresses?: string[]; next?: string };
 type Page = { limit: number; before?: ListCursor } & AddressFilter;
 
 /**
  * A page of `limit` threads, newest first, from the mailboxes and addresses of theirs that `scope` names (every one, by
- * default), after its `next`. `next` comes back when there are more, as the app's lists page (mergePage()).
+ * default), after its `next`, re-verifying live session and restoring status. `next` comes back when there are more,
+ * as the app's lists page (mergePage()).
  */
 async function across(agent: Agent, scope: Scoped, limit: number, read: (stub: Stub, page: Page) => Promise<ThreadSummary[]>): Promise<{ threads: MailboxThread[]; next: string | null }> {
 	let mailboxes = agent.mailboxes;
 	if (scope.mailboxId) {
 		await mailbox(agent, scope.mailboxId);
 		mailboxes = mailboxes.filter((m) => m.id === scope.mailboxId);
+	} else {
+		const liveIds = new Set((await readableMailboxes(agent)).map((m) => m.id));
+		mailboxes = mailboxes.filter((m) => liveIds.has(m.id));
 	}
 	const selected = (scope.addresses ?? []).map(normalizeAddress).filter(Boolean);
 	const queries = planScope(
@@ -648,12 +828,14 @@ async function peek(agent: Agent, threads: { mailboxId: string; threadId: string
 }
 
 async function allLabels(agent: Agent): Promise<Label[]> {
-	agent.labels ??= mergeLabels(await Promise.all(agent.mailboxes.map((m) => agent.env.MAILBOX.getByName(m.id).labels())));
+	if (agent.labels) return agent.labels;
+	const mailboxes = await readableMailboxes(agent);
+	agent.labels = mergeLabels(await Promise.all(mailboxes.map((m) => m.stub.labels())));
 	return agent.labels;
 }
 
-async function savedRule(agent: Agent, mailboxId: string, ruleId: string): Promise<Rule> {
-	const rule = (await (await mailbox(agent, mailboxId)).rules()).find((r) => r.id === ruleId);
+async function savedRule(agent: Agent, mailboxId: string, ruleId: string, stub?: Stub): Promise<Rule> {
+	const rule = (await (stub ?? (await mailbox(agent, mailboxId))).rules()).find((r) => r.id === ruleId);
 	if (!rule) throw new ToolError("There's no such rule");
 	return rule;
 }
@@ -723,13 +905,13 @@ function threadFacts(t: MailboxThread) {
 	return {
 		mailboxId: t.mailboxId,
 		threadId: t.id,
-		subject: cut(t.subject, 200),
+		subject: clean(t.subject, 200),
 		people: t.participants.slice(0, 3).map(address),
 		date: new Date(t.lastMessageAt).toISOString(),
 		messages: t.messageCount,
 		unread: t.unreadCount > 0,
 		labels: t.labels,
-		snippet: cut(t.snippet, 200),
+		snippet: clean(t.snippet, 200),
 	};
 }
 
@@ -737,7 +919,9 @@ function shown(t: MailboxThread): AgentThread {
 	return { mailboxId: t.mailboxId, id: t.id, subject: t.subject, participants: t.participants.slice(0, 3), lastMessageAt: t.lastMessageAt, unreadCount: t.unreadCount };
 }
 
-const address = (a: Address) => (a.name ? `${cut(a.name, 100)} <${cut(a.address, 200)}>` : cut(a.address, 200));
+const address = (a: Address) => (a.name ? `${clean(a.name, 100)} <${clean(a.address, 200)}>` : clean(a.address, 200));
+/** Strips invisible format characters before cutting to `max`, so zero-width padding can't push content out. */
+const clean = (text: string, max: number) => cut(stripInvisible(text), max);
 /** At most `max` characters, the ellipsis too. */
 const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;

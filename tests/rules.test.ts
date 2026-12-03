@@ -119,6 +119,55 @@ describe("Rules", () => {
 			await f.control.parse(await queued("inbound-2"));
 			expect(await models()).toEqual([QUICK_MODEL]);
 		});
+
+		it("skips unchecked mail in Mailbox.aiRules() even when Screener is on", async () => {
+			await box().updateSettings({ screener: true });
+			await aiRules();
+			await f.control.setModels({ quick: "fail" });
+			const input = { ...(await queued()), checkFailures: 2 };
+			await f.control.parse(input);
+			expect((await box().getMessage(input.ingestId))?.message).toMatchObject({ verdict: { kind: "unchecked" }, labels: ["screener"], rules: [] });
+			expect(await models()).toEqual([QUICK_MODEL]);
+		});
+
+		it("short-circuits shadowed AI rules when an earlier static stop-rule matches", async () => {
+			await create(rule({ name: "Stop receipts", conditions: [{ field: "subject", op: "contains", value: "receipt" }], actions: [{ do: "star" }], stop: true }));
+			await aiRules();
+			const input = await queued();
+			await f.control.parse(input);
+			expect((await box().getMessage(input.ingestId))?.message).toMatchObject({ labels: ["inbox", "starred"], rules: [{ name: "Stop receipts", reason: null }] });
+			expect(await models()).toEqual([QUICK_MODEL]);
+		});
+
+		it("rejects empty or all-invalid AI rule answers for retry, normalizes reasons, and scales token budget", async () => {
+			await receipts();
+			const rules: Rule[] = [];
+			for (let n = 0; n < 6; n++) {
+				rules.push(await create(rule({ name: `AI ${n}`, ai: `Condition ${n}`, actions: [{ do: "star" }] })));
+			}
+			// Empty answers -> CheckError -> requeued.
+			await f.control.setModels({ rules: "empty" });
+			const emptyJob = await queued("empty-1");
+			await f.control.consume([emptyJob]);
+			expect(await box().getMessage(emptyJob.ingestId)).toBeNull();
+			expect((await f.control.state()).jobs.at(-1)).toMatchObject({ ruleFailures: 1 });
+
+			// All-invalid rule indices -> CheckError -> requeued.
+			await f.control.setModels({ rules: [{ rule: 99, match: true, reason: "Bogus" }] });
+			const badJob = await queued("bad-1");
+			await f.control.consume([badJob]);
+			expect(await box().getMessage(badJob.ingestId)).toBeNull();
+			expect((await f.control.state()).jobs.at(-1)).toMatchObject({ ruleFailures: 1 });
+
+			// Partial valid answers: accepted, reason normalized (no invisible chars or newlines), token budget scaled for 6 rules.
+			await f.control.setModels({ rules: [{ rule: 1, match: true, reason: "  Matches\n\t\u200bthis\x07 receipt  " }] });
+			const okJob = await queued("ok-1");
+			await f.control.parse(okJob);
+			const msg = (await box().getMessage(okJob.ingestId))?.message;
+			expect(msg?.rules).toEqual([{ id: rules[0]!.id, name: "AI 0", reason: "Matches this receipt" }]);
+			const call = (await f.control.state()).modelCalls.filter((c) => c.model === RULES_MODEL).at(-1)!;
+			expect(JSON.parse(call.inputs).max_completion_tokens).toBe(1900);
+		});
 	});
 
 	it("keeps a mailbox's rules for the people in it, with labels it has and within its limits", async () => {

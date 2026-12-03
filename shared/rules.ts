@@ -21,6 +21,26 @@ export function matchConditions(rule: Pick<RuleInput, "match" | "conditions">, f
 	return rule.match === "all" ? rule.conditions.every(met) : rule.conditions.some(met);
 }
 
+/**
+ * Enabled AI rules whose other conditions match, in order, stopping as soon as an earlier static rule with `stop`
+ * matches: Mailbox.runRules() breaks there, so no later AI rule can run.
+ */
+export function aiRuleCandidates<R extends Pick<RuleInput, "enabled" | "match" | "conditions" | "ai" | "stop">>(
+	rules: readonly R[],
+	facts: RuleFacts,
+): R[] {
+	const candidates: R[] = [];
+	for (const rule of rules) {
+		if (!rule.enabled || !matchConditions(rule, facts)) continue;
+		if (rule.ai !== null) {
+			candidates.push(rule);
+		} else if (rule.stop) {
+			break;
+		}
+	}
+	return candidates;
+}
+
 function meets(c: RuleCondition, facts: RuleFacts): boolean {
 	const headers = (name: string) => facts.headers.filter((h) => h.name === name).map((h) => h.value);
 	switch (c.field) {
