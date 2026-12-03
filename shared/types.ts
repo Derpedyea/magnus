@@ -568,14 +568,58 @@ export interface AgentToolCall {
 /** A conversation the panel links to, from what a tool found. */
 export type AgentThread = Pick<MailboxThread, "mailboxId" | "id" | "subject" | "participants" | "lastMessageAt" | "unreadCount">;
 
+/** A saved draft the assistant created, clickable in the panel to open in the composer. */
+export interface AgentDraft {
+	id: string;
+	mailboxId: string;
+	to: Address[];
+	subject: string;
+}
+
+/** Exact per-message delta to undo a reversible agent mutation (modify_threads or mark_read). */
+export interface AgentUndoDelta {
+	messageId: string;
+	add?: string[];
+	remove?: string[];
+	isRead?: boolean;
+}
+
+export interface AgentUndo {
+	label: string;
+	mailboxes: { mailboxId: string; deltas: AgentUndoDelta[] }[];
+}
+
 export type AgentMessage =
 	| { role: "user"; content: string }
 	| { role: "assistant"; content: string; toolCalls?: AgentToolCall[] }
 	/**
-	 * What a tool did. `content` is what the model reads of it; `summary` and `threads` are what the panel shows, and the
-	 * server doesn't take them back.
+	 * What a tool did. `content` is what the model reads of it; `summary`, `threads`, `drafts`, and `undo` are what the
+	 * panel shows, and the server doesn't take them back.
 	 */
-	| { role: "tool"; toolCallId: string; name: string; content: string; summary: string; threads?: AgentThread[] };
+	| {
+			role: "tool";
+			toolCallId: string;
+			name: string;
+			content: string;
+			summary: string;
+			threads?: AgentThread[];
+			drafts?: AgentDraft[];
+			undo?: AgentUndo;
+			undone?: boolean;
+	  };
+
+/** Incremental event streamed by POST /api/agent when the client accepts `text/event-stream`. */
+export type AgentStreamEvent =
+	| { type: "message"; message: AgentMessage }
+	| { type: "pending"; pending: PendingAction }
+	| { type: "done" }
+	| { type: "error"; error: string };
+
+/** Per-mailbox sender and rule analytics returned by Mailbox.analyzeMailbox(). */
+export interface MailboxAnalysis {
+	topSenders: { address: string; name: string | null; total: number; unread: number; inInbox: number; archived: number }[];
+	rules: { id: string; name: string; enabled: boolean; hasAi: boolean; stop: boolean; hits: number; shadowedBy: string | null }[];
+}
 
 /**
  * A tool call waiting for the person to approve it (Trash, Spam, deleting or applying a rule, a rule that does those):

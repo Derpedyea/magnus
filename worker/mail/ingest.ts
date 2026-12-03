@@ -103,6 +103,12 @@ export async function ingest(env: Env, job: InboundJob, models: Models = env.AI)
 	const replyTo = flatten(email.replyTo);
 	const subject = email.subject ?? "(no subject)";
 	const messageIdHeader = email.messageId ? (parseMessageIds(email.messageId)[0] ?? null) : null;
+	const to = flatten(email.to);
+	const cc = flatten(email.cc);
+	const headers = keptHeaders(email);
+	const listId = headers.find((h) => h.name === "list-id")?.value;
+	const isMailingList = headers.some((h) => h.name === "list-id" || h.name === "list-unsubscribe");
+	const isReply = parseMessageIds(email.inReplyTo).length > 0;
 	// A job queued again for its rules (rulesOrGiveUp()) carries what the checks said.
 	const needed = !imported && job.check === undefined && (await mailbox.needsCheck(sender, messageIdHeader, messageId, bodyDigest));
 	// Read for the models only when they're asked: parsing a big body costs CPU that known senders' mail needn't.
@@ -111,6 +117,11 @@ export async function ingest(env: Env, job: InboundJob, models: Models = env.AI)
 		from,
 		verifiedSender: sender.verified !== null,
 		replyTo,
+		toHeader: to,
+		cc,
+		isMailingList,
+		listId,
+		isReply,
 		subject,
 		// What the recipient sees: the app shows the HTML part when there is one, and the sender can make a plain-text
 		// part say anything else.
@@ -124,9 +135,6 @@ export async function ingest(env: Env, job: InboundJob, models: Models = env.AI)
 	// Back in the queue with the failure counted (checkOrGiveUp()): this copy of the job is done.
 	if (check === "requeued") return;
 
-	const to = flatten(email.to);
-	const cc = flatten(email.cc);
-	const headers = keptHeaders(email);
 	const ruleFacts: RuleFacts = { from, to, cc, envelopeTo: job.envelopeTo, subject, text, headers, sender, attachments: email.attachments.map((a) => ({ inline: isInline(a) })) };
 	// Rules whose AI conditions the model reads, once the rest of each matches and no earlier static stop-rule matches.
 	// Imported mail stays where it was filed.

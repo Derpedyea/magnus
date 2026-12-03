@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
 	type Address,
 	type AddressFilter,
+	type AgentUndoDelta,
 	ALL_MAIL,
 	type AttachmentMeta,
 	buildReferences,
@@ -24,7 +25,9 @@ import {
 	type ListPage,
 	LIVE_RECHECK,
 	type MailCheck,
+	type MailHeader,
 	type MailSettings,
+	type MailboxAnalysis,
 	type LiveEvent,
 	type LocalRecipient,
 	type MessageBlobs,
@@ -305,12 +308,12 @@ const SUBTREE = (param: string) =>
  * Predicate on thread alias `t`: `label`'s view lists it, its key read from `param`. One of its messages carries the label, or
  * one inside it, and belongs to the filtered addresses (?2); All mail is everything but Spam and Trash.
  */
-const IN_LABEL = (param: string, label: string) =>
+const IN_LABEL = (param: string, label: string, extra = "") =>
 	label === ALL_MAIL
-		? `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${IN_ADDRESSES("?2")} AND NOT EXISTS (
+		? `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id${extra} AND ${IN_ADDRESSES("?2")} AND NOT EXISTS (
 				SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label IN ('trash', 'spam')))`
 		: `EXISTS (SELECT 1 FROM messages m JOIN message_labels l ON l.message_id = m.id
-				WHERE m.thread_id = t.id AND l.label IN (${SUBTREE(param)}) AND ${IN_ADDRESSES("?2")})`;
+				WHERE m.thread_id = t.id AND l.label IN (${SUBTREE(param)})${extra} AND ${IN_ADDRESSES("?2")})`;
 /** Where a label goes last among those inside the label in `param` (NULL for the top). */
 const LAST_POSITION = (param: string) => `(SELECT coalesce(max(position), 0) + 1 FROM labels WHERE parent IS ${param})`;
 /** IN_ADDRESSES for the failed table, whose rows carry the one address they were delivered to. */
@@ -1210,23 +1213,124 @@ export class Mailbox extends DurableObject<Env> {
 	 * A thread is listed when one of its messages carries the label, or a label inside it, and belongs to the filtered
 	 * addresses.
 	 */
-	async listThreads(query: { label: string } & ListPage & AddressFilter): Promise<ThreadSummary[]> {
-		return this.page(IN_LABEL("?1", query.label), query.label, query);
+	async listThreads(query: { label: string; unreadOnly?: boolean } & ListPage & AddressFilter): Promise<ThreadSummary[]> {
+		return this.page(IN_LABEL("?1", query.label, query.unreadOnly ? " AND m.is_read = 0" : ""), query.label, query);
 	}
 
 	/**
 	 * Threads with a matching message, in list order like any other view so they page the same way. The assistant's
-	 * search can narrow it further: to words in the sender (`from`), to messages dated from `since` up to `until`, and to
-	 * threads a label's view lists. `query` or `from` has to have a word.
+	 * search can narrow it further: to words in the sender (`from`), recipient (`to`), messages dated from `since` up to
+	 * `until`, unread messages (`unreadOnly`), attachments (`hasAttachment`), and threads a label's view lists.
 	 */
-	async search(query: { query: string; from?: string; since?: number; until?: number; label?: string } & ListPage & AddressFilter): Promise<ThreadSummary[]> {
-		const match = [toFtsQuery(query.query), query.from ? toFtsQuery(query.from, "sender") : null].filter(Boolean).join(" ");
-		if (!match) return [];
-		const filter = `t.id IN (SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
-			WHERE messages_fts MATCH ?1 AND ${IN_ADDRESSES("?2")} AND (?7 IS NULL OR m.date >= ?7) AND (?8 IS NULL OR m.date < ?8))
-			${query.label ? `AND ${IN_LABEL("?6", query.label)}` : ""}`;
-		// Every view's SQL reads the highest parameter (?8 here) and may leave out lower ones, as All mail does its key.
-		return this.page(filter, match, query, [query.label ?? null, query.since ?? null, query.until ?? null]);
+	async search(
+		query: {
+			query?: string;
+			from?: string;
+			to?: string;
+			since?: number;
+			until?: number;
+			label?: string;
+			unreadOnly?: boolean;
+			hasAttachment?: boolean;
+		} & ListPage &
+			AddressFilter,
+	): Promise<ThreadSummary[]> {
+		const hasFts = Boolean(query.query?.trim() || query.from?.trim());
+		const match = [query.query ? toFtsQuery(query.query) : null, query.from ? toFtsQuery(query.from, "sender") : null].filter(Boolean).join(" ");
+		if (hasFts && !match) return [];
+		const toFilter = query.to ? " AND (instr(lower(m.to_json), ?9) > 0 OR instr(lower(m.cc_json), ?9) > 0 OR instr(lower(coalesce(m.envelope_to, '')), ?9) > 0)" : "";
+		const unreadFilter = query.unreadOnly ? " AND m.is_read = 0" : "";
+		const attachFilter = query.hasAttachment ? " AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.inline = 0)" : "";
+		const base = hasFts
+			? `SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
+			   WHERE messages_fts MATCH ?1 AND ${IN_ADDRESSES("?2")} AND (?7 IS NULL OR m.date >= ?7) AND (?8 IS NULL OR m.date < ?8)${toFilter}${unreadFilter}${attachFilter}`
+			: `SELECT m.thread_id FROM messages m
+			   WHERE ?1 = '' AND ${IN_ADDRESSES("?2")} AND (?7 IS NULL OR m.date >= ?7) AND (?8 IS NULL OR m.date < ?8)${toFilter}${unreadFilter}${attachFilter}`;
+		const filter = `t.id IN (${base}) ${query.label ? `AND ${IN_LABEL("?6", query.label)}` : ""}`;
+		// Every view's SQL reads the highest parameter (?9 when `to` is set, else ?8) and may leave out lower ones.
+		const more: (string | number | null)[] = [query.label ?? null, query.since ?? null, query.until ?? null];
+		if (query.to) more.push(query.to.trim().toLowerCase());
+		return this.page(filter, match, query, more);
+	}
+
+	/** Sender volume/triage patterns and rule hit/shadow analytics for suggesting and cleaning up rules. */
+	async analyzeMailbox(): Promise<MailboxAnalysis> {
+		const topSenders = this.sql
+			.exec<{ address: string; name: string | null; total: number; unread: number; inInbox: number }>(
+				`SELECT lower(json_extract(m.from_json, '$.address')) AS address,
+					max(nullif(trim(json_extract(m.from_json, '$.name')), '')) AS name,
+					count(*) AS total,
+					sum(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END) AS unread,
+					sum(CASE WHEN EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label = 'inbox') THEN 1 ELSE 0 END) AS inInbox
+				 FROM messages m
+				 WHERE m.direction = 'in'
+					AND NOT EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label IN ('trash', 'spam'))
+				 GROUP BY lower(json_extract(m.from_json, '$.address'))
+				 HAVING address IS NOT NULL
+				 ORDER BY total DESC, address ASC
+				 LIMIT 15`,
+			)
+			.toArray()
+			.map((s) => ({ ...s, archived: s.total - s.inInbox }));
+		const hitRows = this.sql
+			.exec<{ rule_id: string; hits: number }>(`SELECT rule_id, count(*) AS hits FROM rule_runs GROUP BY rule_id`)
+			.toArray();
+		const hitsById = new Map(hitRows.map((r) => [r.rule_id, r.hits]));
+		const list = this.ruleList();
+		let unconditionalStop: string | null = null;
+		const seenStops = new Map<string, string>();
+		const rules = list.map((r) => {
+			const sig = JSON.stringify({ match: r.match, conditions: r.conditions, ai: r.ai });
+			const shadowedBy = unconditionalStop ?? seenStops.get(sig) ?? null;
+			if (r.enabled && r.stop) {
+				if (r.conditions.length === 0 && r.ai === null && unconditionalStop === null) unconditionalStop = r.name;
+				else if (!seenStops.has(sig)) seenStops.set(sig, r.name);
+			}
+			return { id: r.id, name: r.name, enabled: r.enabled, hasAi: r.ai !== null, stop: r.stop, hits: hitsById.get(r.id) ?? 0, shadowedBy };
+		});
+		return { topSenders, rules };
+	}
+
+	/** Exact per-message label and read state of these threads, captured before reversible mutations to enable exact Undo. */
+	async threadStates(threadIds: string[]): Promise<{ threadId: string; id: string; isRead: boolean; labels: string[] }[]> {
+		if (threadIds.length === 0) return [];
+		return this.sql
+			.exec<{ thread_id: string; id: string; is_read: number; labels: string }>(
+				`SELECT m.thread_id, m.id, m.is_read,
+					(SELECT json_group_array(label) FROM message_labels l WHERE l.message_id = m.id) AS labels
+				 FROM messages m WHERE m.thread_id IN (SELECT value FROM json_each(?1))`,
+				JSON.stringify(threadIds),
+			)
+			.toArray()
+			.map((r) => ({ threadId: r.thread_id, id: r.id, isRead: r.is_read === 1, labels: JSON.parse(r.labels) }));
+	}
+
+	/** Atomically applies exact per-message undo deltas and broadcasts threads.changed. Returns restored message count. */
+	async restoreThreadStates(deltas: AgentUndoDelta[]): Promise<number> {
+		if (deltas.length === 0) return 0;
+		const { restored, threadIds } = this.ctx.storage.transactionSync(() => {
+			const ids = deltas.map((d) => d.messageId);
+			const existing = new Map(
+				this.sql
+					.exec<{ id: string; thread_id: string }>(`SELECT id, thread_id FROM messages WHERE id IN (SELECT value FROM json_each(?1))`, JSON.stringify(ids))
+					.toArray()
+					.map((r) => [r.id, r.thread_id]),
+			);
+			const touched = new Set<string>();
+			let count = 0;
+			for (const d of deltas) {
+				const threadId = existing.get(d.messageId);
+				if (!threadId) continue;
+				if (d.remove?.length) this.removeLabels([d.messageId], d.remove);
+				if (d.add?.length) this.addLabels([d.messageId], d.add);
+				if (d.isRead !== undefined) this.sql.exec(`UPDATE messages SET is_read = ?2 WHERE id = ?1`, d.messageId, d.isRead ? 1 : 0);
+				touched.add(threadId);
+				count++;
+			}
+			return { restored: count, threadIds: [...touched] };
+		});
+		if (threadIds.length > 0) this.broadcast({ type: "threads.changed", threadIds });
+		return restored;
 	}
 
 	/**
@@ -1683,6 +1787,72 @@ export class Mailbox extends DurableObject<Env> {
 			.toArray()
 			.map(toThreadSummary);
 		return { threads, matched: matched.length, scanned, aiNotChecked: input.ai !== null };
+	}
+
+	/**
+	 * Sample inbound messages for testing a candidate rule (including its AI condition via checkRules() in worker/agent.ts).
+	 * Either inspects the requested `messageIds` or picks the newest static-matching messages.
+	 */
+	async sampleRuleMessages(
+		input: Pick<RuleInput, "match" | "conditions">,
+		messageIds?: string[],
+		limit = 5,
+	): Promise<
+		{
+			id: string;
+			threadId: string;
+			from: Address;
+			to: Address[];
+			cc: Address[];
+			replyTo: Address[];
+			envelopeTo: string;
+			subject: string;
+			text: string | null;
+			hasHtml: boolean;
+			senderVerified: boolean;
+			headers: MailHeader[];
+			inReplyTo: string[];
+			attachments: { filename: string; contentType: string; contentId: string | null; inline: boolean }[];
+			staticMatch: boolean;
+		}[]
+	> {
+		const cap = Math.min(Math.max(limit, 1), 5);
+		const pickedIds = messageIds?.length ? [...new Set(messageIds)].slice(0, cap) : this.ruleScan(input).matched.slice(0, cap).map((m) => m.id);
+		if (pickedIds.length === 0) return [];
+		const rows = this.sql
+			.exec<MessageRow & { envelope_to: string | null; headers_json: string | null }>(
+				`SELECT m.*, '[]' AS labels FROM messages m WHERE m.direction = 'in' AND m.id IN (SELECT value FROM json_each(?1)) ORDER BY m.date DESC, m.id DESC`,
+				JSON.stringify(pickedIds),
+			)
+			.toArray();
+		const atts = this.sql
+			.exec<AttachmentRow>(`SELECT * FROM attachments WHERE message_id IN (SELECT value FROM json_each(?1))`, JSON.stringify(pickedIds))
+			.toArray();
+		return rows.map((r) => {
+			const msgAtts = atts.filter((a) => a.message_id === r.id).map((a) => ({ filename: a.filename, contentType: a.content_type, contentId: a.content_id, inline: a.inline === 1 }));
+			const from: Address = JSON.parse(r.from_json);
+			const to: Address[] = JSON.parse(r.to_json);
+			const cc: Address[] = JSON.parse(r.cc_json);
+			const headers: MailHeader[] = r.headers_json ? JSON.parse(r.headers_json) : [];
+			const facts: RuleFacts = { from, to, cc, envelopeTo: r.envelope_to ?? "", subject: r.subject, text: r.text_body, headers, attachments: msgAtts, sender: { verified: r.sender } };
+			return {
+				id: r.id,
+				threadId: r.thread_id,
+				from,
+				to,
+				cc,
+				replyTo: JSON.parse(r.reply_to_json),
+				envelopeTo: r.envelope_to ?? "",
+				subject: r.subject,
+				text: r.text_body,
+				hasHtml: r.html_key !== null,
+				senderVerified: r.sender !== null,
+				headers,
+				inReplyTo: JSON.parse(r.in_reply_to),
+				attachments: msgAtts,
+				staticMatch: matchConditions(input, facts),
+			};
+		});
 	}
 
 	/**

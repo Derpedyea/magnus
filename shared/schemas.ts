@@ -188,12 +188,36 @@ const AgentMessageSchema = z.discriminatedUnion("role", [
 
 export const AgentRequestSchema = z.object({
 	messages: z.array(AgentMessageSchema).min(1).max(MAX_AGENT_MESSAGES),
-	/** The conversation open beside the panel, if any. */
-	context: z.object({ mailboxId: AgentId, threadId: AgentId }).nullable().default(null),
+	/** The conversation and/or view open beside the panel, if any. */
+	context: z
+		.object({
+			view: z.string().max(64).optional(),
+			mailboxId: AgentId.optional(),
+			threadId: AgentId.optional(),
+		})
+		.nullable()
+		.default(null),
 });
 
 /** A PendingAction the person approved, which is checked again as if the model had just asked for it. */
 export const AgentApproveSchema = z.object({ action: z.object({ id: AgentId, name: z.string().max(64), args: z.record(z.string(), z.unknown()) }) });
+
+/** Exact per-message delta to undo a reversible agent mutation (POST /api/agent/undo). */
+export const MAX_UNDO_LABEL = 200;
+export const MAX_UNDO_DELTAS = 2000;
+export const MAX_UNDO_MAILBOXES = 20;
+const UndoDeltaSchema = z.object({
+	messageId: AgentId,
+	add: z.array(labelOr(ADDABLE)).max(50).optional(),
+	remove: z.array(labelOr(REMOVABLE)).max(50).optional(),
+	isRead: z.boolean().optional(),
+});
+export const AgentUndoSchema = z.object({
+	undo: z.object({
+		label: z.string().max(MAX_UNDO_LABEL),
+		mailboxes: z.array(z.object({ mailboxId: AgentId, deltas: z.array(UndoDeltaSchema).min(1).max(MAX_UNDO_DELTAS) })).min(1).max(MAX_UNDO_MAILBOXES),
+	}),
+});
 
 /** `bytes` long once decoded, as a browser writes a subscription's keys. */
 const base64url = (bytes: number, check: (decoded: Uint8Array) => boolean = () => true) =>
