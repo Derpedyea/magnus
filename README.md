@@ -107,7 +107,7 @@ applies itself. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the full des
 
 ## Run it locally
 
-Needs Node 22+ and pnpm 10. No Cloudflare account required.
+Needs Node 22+ and pnpm 12. No Cloudflare account required.
 
 ```sh
 git clone https://github.com/Derpedyea/magnus && cd magnus
