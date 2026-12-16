@@ -1,10 +1,23 @@
+# Dependencies and build output
 node_modules/
 dist/
+coverage/
+
+# Wrangler's local state (D1, R2, DO storage, e2e runs)
 .wrangler/
+
+# Secrets
 .dev.vars
 .dev.vars.*
 .env
 .env.*
+
+# End-to-end test logs and reports
+.e2e/
+
+# Per-machine agent settings (the shared .claude/settings.json stays tracked)
+.claude/settings.local.json
+
+# Misc
 *.log
 .DS_Store
-.e2e/
