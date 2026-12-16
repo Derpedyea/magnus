@@ -29,7 +29,7 @@ describe("ingest", () => {
 			{ id: `${input.ingestId}-2`, filename: "logo.png", contentType: "image/png", size: 3, inline: true, contentId: "logo" },
 		] });
 		expect(stored?.message.text?.trim()).toBe("Your receipt");
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT in_reply_to, refs FROM messages")).toEqual([{ in_reply_to: '["<parent@outside.test>"]', refs: '["<root@outside.test>","<parent@outside.test>"]' }]);
 		expect((await (await f.env.MAIL.get(r2Keys.html(ids.alice, input.ingestId)))?.text())?.trim()).toBe("<p>Your <b>receipt</b></p>");
 		expect(await (await f.env.MAIL.get(r2Keys.attachment(ids.alice, input.ingestId, `${input.ingestId}-1`)))?.text()).toBe("%PDF");
@@ -42,7 +42,7 @@ describe("ingest", () => {
 			.replace("References: <root@outside.test> <parent@outside.test>", `References: ${refs.join(" ")}`);
 		const input = await store(raw);
 		await f.control.parse(input);
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT in_reply_to, refs FROM messages")).toEqual([
 			{ in_reply_to: '["<first@outside.test>"]', refs: JSON.stringify([refs[0], ...refs.slice(-63)]) },
 		]);
@@ -71,7 +71,7 @@ describe("ingest", () => {
 		await f.control.parse(second);
 		expect((await f.control.state()).modelCalls).toHaveLength(checked);
 		expect(await f.env.MAILBOX.getByName(ids.alice).getMessage(second.ingestId)).toBeNull();
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT message_id, address FROM message_addresses ORDER BY address")).toEqual([
 			{ message_id: first.ingestId, address: "alice@example.com" },
 			{ message_id: first.ingestId, address: "family@example.com" },

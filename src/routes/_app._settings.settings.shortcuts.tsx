@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { type AppHotkeyId, type AppHotkeyListItem, formatForDisplay, useCustomHotkeys, useHotkeyRecorder } from "@tanstack/react-hotkeys";
+import { type AppHotkeyId, type AppHotkeyListItem, formatForDisplay, type RecorderRejection, useCustomHotkeys, useHotkeyRecorder } from "@tanstack/react-hotkeys";
 import { RotateCcwIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -69,7 +69,8 @@ function ShortcutRow({ item }: { item: AppHotkeyListItem }) {
 			const [conflict] = findConflicts(id, hotkey);
 			return conflict ? `${formatForDisplay(hotkey)} is already ${conflict.meta?.name ?? conflict.id}` : true;
 		},
-		onReject: (rejection) => setError(rejection.message),
+		// Only `validate` rejections carry a message; the recorder's own checks give a reason.
+		onReject: (rejection) => setError(rejection.message ?? rejectionMessage(rejection)),
 		onRecord: (hotkey) => {
 			setError(null);
 			setCustomHotkey(id, hotkey);
@@ -122,4 +123,20 @@ function ShortcutRow({ item }: { item: AppHotkeyListItem }) {
 			) : null}
 		</div>
 	);
+}
+
+/** What to say when the recorder itself turns keys down (validate's own refusals come with their message). */
+function rejectionMessage({ reason, hotkey, conflicts }: RecorderRejection): string {
+	switch (reason) {
+		case "conflict": {
+			const name = conflicts?.[0]?.registration.options.meta?.name;
+			return `${hotkey ? formatForDisplay(hotkey) : "That"} is already ${name ?? "in use"}`;
+		}
+		case "alt-graph":
+			return "AltGr can't be part of a shortcut";
+		case "whitespace":
+			return "Space can't be part of a shortcut";
+		default:
+			return "That key can't be used for a shortcut";
+	}
 }

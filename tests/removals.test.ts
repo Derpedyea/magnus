@@ -369,7 +369,7 @@ describe("removing a person", () => {
 		await f.control.afterIO({ operation: "get", prefix: r2Keys.upload(ids.alice, ""), mailboxId: ids.alice, hide: true });
 		await mailbox.drain();
 		expect((await f.control.state()).sends.map((s) => s.subject)).toEqual(["First"]);
-		const storage = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const storage = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await storage.exec("SELECT subject, delivery_status FROM messages WHERE delivery_status IS NOT NULL ORDER BY subject")).toEqual([
 			{ subject: "First", delivery_status: "sent" },
 			{ subject: "Second", delivery_status: "failed" },
@@ -421,7 +421,7 @@ describe("removing a person", () => {
 
 		await mailbox.drain();
 		expect((await f.control.state()).sends.map((s) => s.subject)).toEqual(["Bob's"]);
-		const storage = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.shared });
+		const storage = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.shared });
 		expect(await storage.exec("SELECT subject, delivery_detail FROM messages WHERE delivery_status = 'failed'")).toEqual([
 			{ subject: "Alice's", delivery_detail: "Not sent: whoever sent it had left this mailbox when it was due." },
 		]);
@@ -435,7 +435,7 @@ describe("removing a person", () => {
 		// A directory that can't answer sends nothing, and the outbox asks again in a minute.
 		await f.control.failNext("directory", "SELECT * FROM mailboxes WHERE id = ?1");
 		await mailbox.drain();
-		const storage = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const storage = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await storage.exec("SELECT count(*) AS n FROM outbox")).toEqual([{ n: 1 }]);
 		expect(await mailbox.alarmAt()).toBe(NOW + 10_000 + 60_000);
 

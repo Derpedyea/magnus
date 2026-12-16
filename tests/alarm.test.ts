@@ -9,7 +9,7 @@ describe("send alarm", () => {
 	afterAll(async () => { await f?.server.close(); });
 	beforeEach(async () => { ids = await f.seed(); });
 	const mailbox = () => f.env.MAILBOX.getByName(ids.alice);
-	const storage = () => f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+	const storage = () => f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 	async function upload(): Promise<SendAttachmentRef> {
 		const ref = { r2Key: r2Keys.upload(ids.alice, "file"), filename: "receipt.pdf", contentType: "application/pdf", size: 4 };
 		await f.env.MAIL.put(ref.r2Key, "%PDF");

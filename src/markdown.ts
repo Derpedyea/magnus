@@ -16,10 +16,11 @@ import { find } from "linkifyjs";
  * and backticks wherever they are.
  */
 const LiteralParagraph = Paragraph.extend({
-	renderMarkdown: (node, h, ctx) =>
-		(Paragraph.config.renderMarkdown?.(node, h, ctx) ?? "").replace(/^([ \t]*)([-+=#]|\d{1,9}(?=[.)]))/gm, (_, indent: string, lead: string) =>
+	renderMarkdown(node, h, ctx) {
+		return (this.parent?.(node, h, ctx) ?? "").replace(/^([ \t]*)([-+=#]|\d{1,9}(?=[.)]))/gm, (_, indent: string, lead: string) =>
 			/\d/.test(lead) ? `${indent}${lead}\\` : `${indent}\\${lead}`,
-		),
+		);
+	},
 });
 
 /** What mail can hold: markdown's own formatting, minus underline, which it can't write. */

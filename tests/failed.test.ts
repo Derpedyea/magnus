@@ -155,7 +155,7 @@ describe("Failed", () => {
 		await f.control.stallDeletes(r2Keys.message(ids.alice, input.ingestId));
 		// Never settles: the Worker is restarted under it.
 		void alice().deleteFailed(input.ingestId).catch(() => null);
-		const storage = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const storage = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		await vi.waitFor(async () => expect(await storage.exec("SELECT * FROM trash")).not.toEqual([]));
 		await f.restart();
 		expect(await alice().alarmAt()).not.toBeNull();

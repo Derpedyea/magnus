@@ -20,7 +20,7 @@ describe("restoring a mailbox", () => {
 	afterAll(async () => { await f?.server.close(); });
 	beforeEach(async () => { ids = await f.seed(); });
 	const mailbox = () => f.env.MAILBOX.getByName(ids.alice);
-	const storage = () => f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+	const storage = () => f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 	const hourAgo = () => new Date(Date.now() - 3600_000).toISOString();
 	const restore = async (at: string, id = ids.alice, user: "admin" | "alice" = "admin") =>
 		f.worker.fetch(`${ORIGIN}/api/admin/mailboxes/${id}/restore`, {
@@ -386,7 +386,7 @@ describe("restoring a mailbox", () => {
 			other: "let its copy go",
 			setup: async (id: string, rawKey: string, at: number) => {
 				await bob().holding([]);
-				await (await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.bob })).exec(`INSERT INTO deleted_messages (id, raw_key, received_at) VALUES ('${id}', '${rawKey}', ${at})`);
+				await (await f.worker.getDurableObjectStorage("Mailbox", { name: ids.bob })).exec(`INSERT INTO deleted_messages (id, raw_key, received_at) VALUES ('${id}', '${rawKey}', ${at})`);
 			},
 			letGo: async () => { await bob().drain(); },
 		},
@@ -436,7 +436,7 @@ describe("restoring a mailbox", () => {
 		const rawKey = r2Keys.raw(id, at + 1000);
 		await f.env.MAIL.put(rawKey, RAW, { customMetadata: { envelopeFrom: "sender@outside.test", envelopeTo: "family@example.com", mailboxes: `${ids.alice},${ids.bob}` } });
 		await bob().holding([]);
-		await (await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.bob })).exec(`INSERT INTO deleted_messages (id, raw_key, received_at) VALUES ('${id}', '${rawKey}', ${at + 1000})`);
+		await (await f.worker.getDurableObjectStorage("Mailbox", { name: ids.bob })).exec(`INSERT INTO deleted_messages (id, raw_key, received_at) VALUES ('${id}', '${rawKey}', ${at + 1000})`);
 		await restoring();
 		await bob().drain();
 		expect(await f.env.MAIL.head(rawKey)).not.toBeNull();
