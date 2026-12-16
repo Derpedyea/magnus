@@ -83,7 +83,7 @@ describe("importing from Proton on the server", () => {
 		const sent = (await f.control.exportState()).requests.find((r) => r.path === "/start");
 		expect(sent?.body).toBe(JSON.stringify({ login: "alice@proton.test", password: "hunter2" }));
 		// Nothing of the sign-in is kept: not the password, not the Proton address.
-		const stored = JSON.stringify(await (await f.worker.getDurableObjectStorage("PROTON_IMPORT", { name: ids.alice })).exec("SELECT * FROM job"));
+		const stored = JSON.stringify(await (await f.worker.getDurableObjectStorage("ProtonImport", { name: ids.alice })).exec("SELECT * FROM job"));
 		expect(stored).not.toMatch(/hunter2|proton\.test/);
 
 		await f.control.setExport({ labels: LABELS, state: { phase: "exporting", percent: 40 } });

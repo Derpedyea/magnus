@@ -52,7 +52,7 @@ describe("Rules", () => {
 
 		const spam = await deliver("offer", { subject: "An offer", sender: verified });
 		expect(spam).toMatchObject({ inbox: false, message: { labels: ["spam"], rules: [{ id: offers.id }] } });
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT * FROM senders")).toEqual([]);
 
 		const trashed = await deliver("hello", { from: { address: "friend@else.test" }, subject: "Hello" });

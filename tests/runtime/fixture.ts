@@ -16,7 +16,7 @@ export async function fixture() {
 		// Production's sign-in limits (wrangler.jsonc), raised: every request here comes from one address, and counts can't be reset.
 		ratelimits: [
 			...["AUTH_LIMIT_100_PER_10S", "AUTH_LIMIT_3_PER_10S", "AUTH_LIMIT_3_PER_60S", "AUTH_LIMIT_10_PER_60S", "IMPORT_LIMIT_60_PER_60S"]
-				.map((name, i) => ({ name, namespace_id: String(i + 1), simple: { limit: 1000, period: 60 } })),
+				.map((name, i) => ({ name, namespace_id: String(i + 1), simple: { limit: 1000, period: 60 as const } })),
 			{ name: "OUTBOUND_LIMIT_30_PER_60S", namespace_id: "6", simple: { limit: 30, period: 60 } },
 		],
 		durable_objects: { bindings: [{ name: "MAILBOX", class_name: "Mailbox" }, { name: "VAULT", class_name: "Vault" }, { name: "PROTON_IMPORT", class_name: "ProtonImport" }] },

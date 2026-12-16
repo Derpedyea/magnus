@@ -94,7 +94,7 @@ describe("import", () => {
 		// Verdicts in the file aren't ours to show or triage by.
 		expect(stored?.message).toMatchObject({ direction: "in", isRead: true, auth: null, labels: expect.arrayContaining(["inbox", "work"]) });
 		expect(stored?.message.labels).toHaveLength(2);
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT refs FROM messages")).toEqual([{ refs: "[]" }]);
 		expect(await alice().listThreads({ label: "inbox", limit: 50, addresses: ["alice@example.com"] })).toMatchObject([{ subject: "Hello", unreadCount: 0 }]);
 	});
@@ -115,7 +115,7 @@ describe("import", () => {
 	it("keeps who sent mail was Bcc'd to, and learns them as people written to", async () => {
 		const sent = eml({ from: "Alice <alice@example.com>", to: "Pal <pal@outside.test>" }).replace("Subject:", "Bcc: Quiet <quiet@outside.test>\r\nSubject:");
 		await importNow(sent, "read=1");
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT bcc_json FROM messages")).toEqual([{ bcc_json: '[{"address":"quiet@outside.test","name":"Quiet"}]' }]);
 		expect(await alice().contacts(10)).toEqual(expect.arrayContaining([expect.objectContaining({ address: "quiet@outside.test", sent: 1 })]));
 		expect(await alice().search({ query: "quiet", limit: 50 })).toHaveLength(1);
@@ -133,13 +133,13 @@ describe("import", () => {
 	it("doesn't let a file's own Cloudflare stamp vouch for its sender or judge where it goes", async () => {
 		const stamped = eml({ from: "Bank <alerts@bank.test>" }).replace("Delivered-To:", "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=bank.test; dkim=pass header.d=bank.test\r\nX-CF-SpamH-Score: 1\r\nDelivered-To:");
 		const { id } = await importNow(stamped, "labels=inbox&read=0&sent=0");
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await db.exec("SELECT sender, verdict_json, auth_json FROM messages")).toEqual([{ sender: null, verdict_json: null, auth_json: null }]);
 		expect((await alice().getMessage(id))?.message).toMatchObject({ labels: ["inbox"], verdict: null });
 	});
 
 	it("doesn't trust again someone marked as spam here because old sent mail wrote to them", async () => {
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		await alice().contacts(1);
 		await db.exec("INSERT INTO senders (address, verdict) VALUES ('pal@outside.test', 'spam')");
 		await importNow(eml({ from: "Alice <alice@example.com>", to: "Pal <pal@outside.test>" }), "read=1");
@@ -322,7 +322,7 @@ describe("import", () => {
 	it("keeps how many ids an imported message can claim in bounds", async () => {
 		const refs = Array.from({ length: 2000 }, (_, i) => `<ref-${i}@outside.test>`).join(" ");
 		await importNow(eml({ inReplyTo: `${refs} ${refs}` }));
-		const db = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const db = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		const [row] = await db.exec("SELECT count(*) AS n FROM thread_refs");
 		expect(Number(row?.n)).toBeLessThanOrEqual(65);
 	});

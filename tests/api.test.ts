@@ -135,7 +135,7 @@ describe("API permissions", () => {
 
 	it.each(["bob@example.com", "readonly@example.com", "disabled@example.com", "alice@receive.test"])("refuses sending as %s", async (from) => {
 		expect((await request(`/mailboxes/${ids.alice}/send`, "POST", compose(from))).status).toBe(403);
-		const storage = await f.worker.getDurableObjectStorage("MAILBOX", { name: ids.alice });
+		const storage = await f.worker.getDurableObjectStorage("Mailbox", { name: ids.alice });
 		expect(await storage.exec("SELECT * FROM outbox")).toEqual([]);
 	});
 
