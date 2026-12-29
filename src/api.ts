@@ -236,6 +236,7 @@ export const adminApi = {
 	removeDomain: (domain: string) => parseResponse(admin.domains[":domain"].$delete({ param: { domain } })),
 	addPerson: (json: Json<typeof admin.people.$post>) => parseResponse(admin.people.$post({ json })),
 	removePerson: (id: string) => parseResponse(admin.people[":id"].$delete({ param: { id } })),
+	resetPassword: (id: string) => parseResponse(admin.people[":id"]["reset-password"].$post({ param: { id } })),
 	restorePerson: (id: string) => parseResponse(admin.people[":id"].restore.$post({ param: { id } })),
 	deletePerson: (id: string, archiveId: string) => parseResponse(admin.people[":id"].delete.$post({ param: { id }, json: { archiveId } })),
 	addAddress: (json: Json<typeof admin.addresses.$post>) => parseResponse(admin.addresses.$post({ json })),

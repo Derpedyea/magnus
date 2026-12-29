@@ -456,7 +456,8 @@ open tabs.
   on `workers.dev`. Each challenge is a D1 row used once; asking for them is rate-limited per IP.
 - **Passwords** are optional. Settings → Sign-in sets or replaces yours (`/api/auth/save-password`), under the
   same rules as adding a passkey, so a forgotten one is replaced after signing in with a code. Better Auth's own
-  ways to change, reset, or set someone else's are turned off. At least 15 characters (NIST SP 800-63B-4's
+  ways to change, reset, or set someone else's are turned off. An admin can reset someone's from People, which
+  deletes it and ends their sessions; passkeys and Google stay. At least 15 characters (NIST SP 800-63B-4's
   minimum for a password used on its own), and refused if Have I Been Pwned has seen it: only the first 5 hex
   characters of its SHA-1 leave the Worker. Stored as scrypt hashes in `auth_accounts`.
 - **Nobody signs up.** `auth_users` is the list of people, and admins add them. Codes are only sent to

@@ -22,6 +22,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/c
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { toast } from "@/components/ui/toast-manager";
 import { adminApi, authClient, errorMessage } from "../api";
 import { AddressInput } from "../components/AddressInput";
 import { SettingsPage } from "../components/SettingsPage";
@@ -104,6 +105,7 @@ function PersonRow(props: { person: Person; addresses: string[]; self: boolean }
 	const { person } = props;
 	const qc = useQueryClient();
 	const [archiving, setArchiving] = useState(false);
+	const [resetting, setResetting] = useState(false);
 	const refresh = () => qc.invalidateQueries({ queryKey: ["admin"] });
 	// Role and suspension are Better Auth's admin plugin, straight from the browser.
 	const setRole = useMutation({
@@ -115,6 +117,13 @@ function PersonRow(props: { person: Person; addresses: string[]; self: boolean }
 		onSuccess: refresh,
 	});
 	const archive = useMutation({ mutationFn: () => adminApi.removePerson(person.id), onSuccess: refresh });
+	const resetPassword = useMutation({
+		mutationFn: () => adminApi.resetPassword(person.id),
+		onSuccess: () => {
+			setResetting(false);
+			toast.add({ title: `Password reset for ${person.name}`, type: "success" });
+		},
+	});
 	const failed = setRole.error ?? suspend.error;
 
 	return (
@@ -140,7 +149,7 @@ function PersonRow(props: { person: Person; addresses: string[]; self: boolean }
 					<DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`More for ${person.name}`} />}>
 						<EllipsisIcon />
 					</DropdownMenuTrigger>
-					<DropdownMenuContent align="end">
+					<DropdownMenuContent align="end" className="w-auto">
 						{/* You can't lock yourself out: someone else has to change your role, suspend, or archive you. */}
 						<DropdownMenuItem disabled={props.self} onClick={() => setRole.mutate()}>
 							{person.isAdmin ? "Make member" : "Make admin"}
@@ -148,12 +157,33 @@ function PersonRow(props: { person: Person; addresses: string[]; self: boolean }
 						<DropdownMenuItem disabled={props.self} onClick={() => suspend.mutate()}>
 							{person.banned ? "Restore access" : "Suspend"}
 						</DropdownMenuItem>
+						<DropdownMenuItem disabled={props.self} onClick={() => setResetting(true)}>
+							Reset password…
+						</DropdownMenuItem>
 						<DropdownMenuSeparator />
 						<DropdownMenuItem variant="destructive" disabled={props.self} onClick={() => setArchiving(true)}>
 							Archive…
 						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
+				<AlertDialog open={resetting} onOpenChange={setResetting}>
+					<AlertDialogContent>
+						<AlertDialogHeader>
+							<AlertDialogTitle>Reset {person.name}'s password?</AlertDialogTitle>
+							<AlertDialogDescription>
+								Any password they've set stops working, and they're signed out everywhere. They can sign in with a code sent to {person.email} or
+								a passkey, then set a new password in Settings.
+							</AlertDialogDescription>
+						</AlertDialogHeader>
+						{resetPassword.error ? <FieldError>{errorMessage(resetPassword.error)}</FieldError> : null}
+						<AlertDialogFooter>
+							<AlertDialogCancel>Cancel</AlertDialogCancel>
+							<AlertDialogAction variant="destructive" onClick={() => resetPassword.mutate()} disabled={resetPassword.isPending}>
+								Reset password
+							</AlertDialogAction>
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
 				<AlertDialog open={archiving} onOpenChange={setArchiving}>
 					<AlertDialogContent>
 						<AlertDialogHeader>
