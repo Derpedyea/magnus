@@ -179,6 +179,21 @@ export const admin = new Hono<AppEnv>()
 		},
 	)
 
+	/** Deletes their password and signs them out everywhere. They get back in with a code or passkey, and can set a new one. */
+	.post("/people/:id/reset-password", async (c) => {
+		const id = c.req.param("id");
+		if (id === c.var.user.id) return c.json({ error: "Change your own password in Settings." }, 400);
+		const db = c.env.DIRECTORY;
+		if (!(await db.prepare(`SELECT 1 FROM auth_users WHERE id = ?1`).bind(id).first())) return c.json({ error: "Not found" }, 404);
+		const [, , mailboxes] = await db.batch<{ id: string }>([
+			db.prepare(`DELETE FROM auth_accounts WHERE userId = ?1 AND providerId = 'credential'`).bind(id),
+			db.prepare(`DELETE FROM auth_sessions WHERE userId = ?1`).bind(id),
+			db.prepare(`SELECT mailbox_id AS id FROM mailbox_members WHERE user_id = ?1`).bind(id),
+		]);
+		await Promise.all((mailboxes?.results ?? []).map((m) => c.env.MAILBOX.getByName(m.id).recheckSockets()));
+		return c.body(null, 204);
+	})
+
 	/**
 	 * Shuts them out and stops their mail at once. They, their own mailboxes, and addresses that delivered only there are
 	 * kept, archived, until they're restored or deleted for good (worker/removals.ts).

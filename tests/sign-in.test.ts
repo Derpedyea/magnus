@@ -125,6 +125,25 @@ describe("sign-in", () => {
 		expect(signsIn(await signIn(`${PASSWORD}!`))).toBe(true);
 	});
 
+	it("lets an admin reset someone else's password, ending their sessions", async () => {
+		const [admin, alice, bob] = [await f.login("admin"), await f.login("alice"), await f.login("bob")];
+		for (const cookie of [alice, bob]) expect((await call("/auth/save-password", cookie, { password: PASSWORD })).status).toBe(200);
+		const signIn = (name: string) => call("/auth/sign-in/email", "", { email: `${name}@login.test`, password: PASSWORD });
+
+		expect((await call("/admin/people/alice/reset-password", bob, {})).status).toBe(403);
+		expect((await call("/admin/people/admin/reset-password", admin, {})).status).toBe(400);
+		expect((await call("/admin/people/nobody/reset-password", admin, {})).status).toBe(404);
+		expect(signsIn(await signIn("alice"))).toBe(true);
+
+		expect((await call("/admin/people/alice/reset-password", admin, {})).status).toBe(204);
+		expect(await f.env.DIRECTORY.prepare("SELECT 1 FROM auth_sessions WHERE userId = 'alice'").first()).toBeNull();
+		expect((await call("/auth/save-password", alice, { password: PASSWORD })).status).toBe(401);
+		expect(signsIn(await signIn("alice"))).toBe(false);
+		expect(signsIn(await signIn("bob"))).toBe(true);
+
+		expect((await call("/auth/save-password", await f.login("alice"), { password: `${PASSWORD}!` })).status).toBe(200);
+	});
+
 	const BREACHED = "That password has turned up in a data breach. Choose another.";
 	it.each([
 		["too short", "fifteen chars?", "Use at least 15 characters."],

@@ -91,6 +91,7 @@ new token and give it to *Use a different token*.
   addresses that don't exist: reject it (the default), or deliver it to someone.
 - **People.** Add someone with their own mailbox and address; they sign in with a code sent to their sign-in
   email (which can't be at one of your Magnus domains), and can add a passkey after that. Make them an admin,
+  reset their password (it stops working and they're signed out everywhere),
   suspend them (they can't sign in, but their mail keeps arriving), or archive them (they're signed out and
   their mail is refused at once, but their mailbox and its mail are kept: **Restore** under Archived brings them back
   as they were, and **Delete for good** erases them).
